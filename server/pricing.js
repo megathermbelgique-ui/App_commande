@@ -158,7 +158,12 @@ module.exports = function createPricing(store) {
       `SELECT COALESCE(SUM(ROUND(total_cents * (1 + vat_pct / 100.0))), 0) AS due FROM orders
        WHERE client_id = ? AND status != 'annulee' AND paid_on = ''`
     ).get(client.id);
-    const outstandingCents = Number(row.due) || 0;
+    // Les notes de crédit sur des commandes non payées diminuent l'encours.
+    const notes = q(
+      `SELECT COALESCE(SUM(ROUND(n.amount_cents * (1 + o.vat_pct / 100.0))), 0) AS c FROM credit_notes n
+       JOIN orders o ON o.id = n.order_id WHERE o.client_id = ? AND o.status != 'annulee' AND o.paid_on = ''`
+    ).get(client.id);
+    const outstandingCents = Math.max(0, (Number(row.due) || 0) - (Number(notes.c) || 0));
     const orderCents = Math.round(newTotalCents * (1 + vat / 100));
     const limitCents = client.credit_limit_cents;
     let reason = '';

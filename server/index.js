@@ -7,7 +7,7 @@ const { open, normalize, UNITS, UNIT_LABELS, STATUSES, STATUS_LABELS } = require
 const createAuth = require('./auth');
 const { hashPassword, publicUser } = createAuth;
 const createPricing = require('./pricing');
-const { orderPdf } = require('./pdf');
+const { orderPdf, statementPdf } = require('./pdf');
 const { parseCsv } = require('./csv');
 const { readRows, sendWorkbook, headerKey } = require('./excel');
 const { deliveryProvince } = require('./provinces');
@@ -328,6 +328,7 @@ function createApp(store) {
     invoiceNumber: o.invoice_number, invoicedOn: o.invoiced_on, dueOn: o.due_on, paidOn: o.paid_on,
     late: !!o.invoice_number && !o.paid_on && !!o.due_on && o.due_on < today(),
     reminders: o.reminders, lastReminderOn: o.last_reminder_on, deliveredAt: o.delivered_at,
+    creditedCents: q('SELECT COALESCE(SUM(amount_cents), 0) AS c FROM credit_notes WHERE order_id = ?').get(o.id).c,
   });
   const publicLine = (l) => ({
     productId: l.product_id, ref: l.ref, name: l.name, unit: l.unit, unitLabel: l.unitLabel, unitQty: l.unit_qty, qty: l.qty,
@@ -415,6 +416,7 @@ function createApp(store) {
       order: publicOrder(o),
       lines: orderLines(o.id).map(publicLine),
       hasProof: !!q('SELECT 1 AS x FROM delivery_proofs WHERE order_id = ?').get(o.id),
+      creditNotes: q('SELECT number, amount_cents AS amountCents, reason, created_on AS createdOn FROM credit_notes WHERE order_id = ? ORDER BY id').all(o.id),
     });
   });
 
@@ -521,6 +523,69 @@ function createApp(store) {
     res.setHeader('Content-Disposition', `${req.query.dl ? 'attachment' : 'inline'}; filename="${o.invoice_number}.pdf"`);
     orderPdf({ ...o, client: JSON.parse(o.client_snapshot) }, orderLines(o.id), store.settings(), res, undefined, { kind: 'facture' });
   });
+  // Note de crédit : diminue une facture (retour, erreur de prix, geste commercial). Numérotée à la suite, non supprimable.
+  adm.post('/orders/:id/credit-note', (req, res) => {
+    const id = Number(req.params.id);
+    const amount = cents(req.body?.amountCents);
+    const reason = str(req.body?.reason, 300);
+    const number = tx(() => {
+      const o = q('SELECT * FROM orders WHERE id = ?').get(id);
+      if (!o || !o.invoice_number) throw new HttpError(400, "Une note de crédit se rattache à une commande facturée.");
+      const already = q('SELECT COALESCE(SUM(amount_cents), 0) AS c FROM credit_notes WHERE order_id = ?').get(id).c;
+      if (!(amount > 0)) throw new HttpError(400, 'Montant invalide.');
+      if (already + amount > o.total_cents) {
+        throw new HttpError(400, `Le total des notes de crédit dépasserait la facture (reste ${((o.total_cents - already) / 100).toFixed(2)} € HT).`);
+      }
+      const seq = (Number(store.settings().credit_seq) || 0) + 1;
+      q("INSERT OR REPLACE INTO settings(key, value) VALUES ('credit_seq', ?)").run(String(seq));
+      const n = `NC-${new Date().getFullYear()}-${String(seq).padStart(5, '0')}`;
+      q('INSERT INTO credit_notes(number, order_id, amount_cents, reason, created_on) VALUES (?, ?, ?, ?, ?)').run(n, id, amount, reason, today());
+      return n;
+    });
+    res.status(201).json({ number });
+  });
+
+  // Relevé mensuel d'un délégué : par client, ses factures et notes de crédit du mois (montants HT).
+  const monthOf = (v) => (/^\d{4}-(0[1-9]|1[0-2])$/.test(String(v)) ? String(v) : today().slice(0, 7));
+  function statement(month, userName) {
+    const rows = [
+      ...q(`SELECT o.client_snapshot AS snap, o.client_id AS clientId, 'facture' AS type, o.invoice_number AS number, o.invoiced_on AS date,
+              o.number AS orderNumber, o.total_cents AS amountCents, '' AS reason
+            FROM orders o WHERE o.user_name = ? AND o.invoice_number != '' AND o.status != 'annulee' AND o.invoiced_on LIKE ?`).all(userName, month + '%'),
+      ...q(`SELECT o.client_snapshot AS snap, o.client_id AS clientId, 'credit' AS type, n.number, n.created_on AS date,
+              o.invoice_number AS orderNumber, -n.amount_cents AS amountCents, n.reason
+            FROM credit_notes n JOIN orders o ON o.id = n.order_id WHERE o.user_name = ? AND n.created_on LIKE ?`).all(userName, month + '%'),
+    ];
+    const clients = [];
+    for (const r of rows) {
+      const c = JSON.parse(r.snap);
+      const key = r.clientId ?? c.name;
+      let g = clients.find((x) => x.key === key);
+      if (!g) clients.push((g = { key, name: c.name, number: c.number, rows: [], totalCents: 0 }));
+      g.rows.push({ type: r.type, number: r.number, date: r.date, orderNumber: r.orderNumber, amountCents: r.amountCents, reason: r.reason });
+      g.totalCents += r.amountCents;
+    }
+    clients.sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+    for (const g of clients) g.rows.sort((a, b) => a.date.localeCompare(b.date) || a.number.localeCompare(b.number));
+    const sum = (type) => rows.filter((r) => r.type === type).reduce((t, r) => t + r.amountCents, 0);
+    return { delegate: userName, month, clients, invoicesCents: sum('facture'), creditsCents: sum('credit'),
+      totalCents: sum('facture') + sum('credit'), invoiceCount: rows.filter((r) => r.type === 'facture').length };
+  }
+  adm.get('/statements', (req, res) => {
+    const month = monthOf(req.query.month);
+    const names = q(`SELECT DISTINCT user_name AS n FROM orders WHERE user_name != '' ORDER BY user_name COLLATE NOCASE`).all().map((r) => r.n);
+    res.json({ month, delegates: names.map((n) => {
+      const s = statement(month, n);
+      return { name: n, clients: s.clients.length, invoiceCount: s.invoiceCount, invoicesCents: s.invoicesCents, creditsCents: s.creditsCents, totalCents: s.totalCents };
+    }) });
+  });
+  adm.get('/statements/pdf', (req, res) => {
+    const s = statement(monthOf(req.query.month), str(req.query.name, 120));
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `${req.query.dl ? 'attachment' : 'inline'}; filename="releve-${s.month}-${encodeURIComponent(s.delegate.replace(/\s+/g, '-'))}.pdf"`);
+    statementPdf(s, store.settings(), res);
+  });
+
   // Encours par client : ce qui reste dû, la limite, et les factures en retard.
   adm.get('/credit', (req, res) => {
     const clients = q('SELECT * FROM clients ORDER BY name COLLATE NOCASE').all().map((c) => {

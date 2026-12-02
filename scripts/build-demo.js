@@ -118,6 +118,13 @@ Object.assign(orders[3], { invoiceNumber: `FAC-${day(8).slice(0, 4)}-00002`, inv
   proof: { receivedBy: 'Camille Démo', signature, photo: '', userName: 'Luc Livreur', createdAt: day(8) + ' 09:40:00' } });
 Object.assign(orders[4], { invoiceNumber: `FAC-${day(44).slice(0, 4)}-00001`, invoicedOn: day(44), dueOn: day(14), reminders: 1, lastReminderOn: day(5), deliveredAt: day(44) + ' 14:15:00',
   proof: { receivedBy: 'Magasinier', signature, photo: '', userName: 'Luc Livreur', createdAt: day(44) + ' 14:15:00' } });
+// Factures du mois en cours et une note de crédit, pour que le relevé du mois ait du contenu.
+const first = new Date().toISOString().slice(0, 8) + '01';
+const due = (d) => new Date(new Date(d).getTime() + 30 * 86400e3).toISOString().slice(0, 10);
+Object.assign(orders[2], { invoiceNumber: `FAC-${first.slice(0, 4)}-00003`, invoicedOn: first, dueOn: due(first) });
+Object.assign(orders[1], { invoiceNumber: `FAC-${first.slice(0, 4)}-00004`, invoicedOn: first, dueOn: due(first) });
+Object.assign(orders[3], { invoicedOn: first, dueOn: due(first), paidOn: first,
+  creditNotes: [{ number: `NC-${first.slice(0, 4)}-00001`, amountCents: 4500, reason: 'Retour de marchandise', createdOn: first }] });
 users.push({ id: 4, username: 'luc', name: 'Luc Livreur', role: 'livreur', active: true });
 // La démonstration mobile reçoit les commandes à livrer, pour l'écran du livreur.
 const mobile = JSON.parse(fs.readFileSync(path.join(OUT, 'data.json'), 'utf8'));
@@ -127,7 +134,7 @@ fs.writeFileSync(path.join(ADM, 'data.json'), JSON.stringify({
   categories: q('SELECT id, name, sort FROM categories ORDER BY sort, name').all(),
   products: products.map((p) => ({ ...p, active: true })),
   clients: clients.map((c, i) => ({ ...c, delegateId: i < 2 ? 2 : null, discounts: [] })),
-  promos, users, orders, implantations, settings: { ...store.settings(), invoice_seq: '2' },
+  promos, users, orders, implantations, settings: { ...store.settings(), invoice_seq: '4', credit_seq: '1' },
 }));
 fs.copyFileSync(path.join(ROOT, 'node_modules/exceljs/dist/exceljs.min.js'), path.join(ADM, 'exceljs.min.js'));
 fs.copyFileSync(path.join(ROOT, 'node_modules/pdfkit/js/pdfkit.standalone.js'), path.join(ADM, 'pdfkit.standalone.js'));
@@ -137,7 +144,7 @@ const admJs = [
   strip(read('public/shared/ean.js')),
   strip(read('server/provinces.js').replace(/^'use strict';$/m, '').replace(/^module\.exports.*$/m, '')),
   read('demo/demo-admin-api.js'),
-  `const orderPdf = (() => { const STATUS_LABELS = D_STATUS;\n${pdfSrc}\nreturn orderPdf; })();`,
+  `const { orderPdf, statementPdf } = (() => { const STATUS_LABELS = D_STATUS;\n${pdfSrc}\nreturn { orderPdf, statementPdf }; })();`,
   strip(read('public/admin/admin.js')),
 ].join('\n');
 const admCss = read('public/admin/admin.css') + `

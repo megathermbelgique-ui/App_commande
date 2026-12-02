@@ -325,3 +325,26 @@ test('import Excel dans une catégorie choisie', async () => {
   assert.deepEqual(list.map((p) => p.ref).sort(), ['NV-1', 'NV-2']);
   assert.equal((await call('admin', 'GET', '/categories')).data.categories.some((c) => c.name === 'Autre chose'), false);
 });
+
+test('note de crédit et relevé mensuel du délégué', async () => {
+  const o = (await call('admin', 'GET', '/orders?client=3')).data.orders[0]; // facturée plus haut, prise par Léa
+  const month = new Date().toISOString().slice(0, 7);
+  assert.equal((await call('lea', 'POST', `/admin/orders/${o.id}/credit-note`, { amountCents: 1000 })).status, 403);
+  assert.equal((await call('admin', 'POST', `/admin/orders/${o.id}/credit-note`, { amountCents: o.totalCents + 1 })).status, 400);
+  const note = await call('admin', 'POST', `/admin/orders/${o.id}/credit-note`, { amountCents: 2500, reason: 'Retour' });
+  assert.match(note.data.number, /^NC-\d{4}-00001$/);
+  assert.equal((await call('admin', 'GET', `/orders/${o.id}`)).data.creditNotes.length, 1);
+
+  const list = (await call('admin', 'GET', `/admin/statements?month=${month}`)).data.delegates;
+  const lea = list.find((d) => d.name === 'Léa');
+  assert.equal(lea.invoiceCount, 1);
+  assert.equal(lea.invoicesCents, o.totalCents);
+  assert.equal(lea.creditsCents, -2500);
+  assert.equal(lea.totalCents, o.totalCents - 2500);
+  assert.equal(list.find((d) => d.name === 'Jean').invoiceCount, 0); // sa commande n'est pas facturée
+  const other = (await call('admin', 'GET', '/admin/statements?month=2020-01')).data.delegates;
+  assert.equal(other.find((d) => d.name === 'Léa').totalCents, 0);
+  const pdf = await call('admin', 'GET', `/admin/statements/pdf?month=${month}&name=${encodeURIComponent('Léa')}`);
+  assert.equal(pdf.data.subarray(0, 5).toString(), '%PDF-');
+  assert.equal((await call('lea', 'GET', `/admin/statements?month=${month}`)).status, 403);
+});

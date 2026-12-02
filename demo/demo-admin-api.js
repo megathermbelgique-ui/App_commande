@@ -4,7 +4,7 @@ const dNorm = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').to
 const dErr = (status, message) => Object.assign(new Error(message), { status });
 const D_UNITS = { piece: 'Pièce', boite: 'Boîte', carton: 'Carton', palette: 'Palette' };
 const D_STATUS = { recue: 'Reçue', preparation: 'En préparation', expediee: 'Expédiée', livree: 'Livrée', annulee: 'Annulée' };
-const D_KEY = 'demo-admin:v3';
+const D_KEY = 'demo-admin:v4';
 let dState = null;
 let dUser = null;
 try { dUser = JSON.parse(sessionStorage.getItem(D_KEY + ':user')); } catch {}
@@ -37,11 +37,34 @@ const dPromoOut = (x) => {
 const dToday = () => new Date().toISOString().slice(0, 10);
 const dEuros = (cents) => (cents / 100).toFixed(2).replace('.', ',') + ' €';
 // Champs calculés d'une commande (retard de paiement, total TTC, province).
-const dOrder = (o) => ({ ...o, proof: undefined, statusLabel: D_STATUS[o.status], province: deliveryProvince(o.client),
+const dOrder = (o) => ({ ...o, proof: undefined, creditNotes: undefined, creditedCents: (o.creditNotes || []).reduce((t, n) => t + n.amountCents, 0), statusLabel: D_STATUS[o.status], province: deliveryProvince(o.client),
   totalTtcCents: Math.round(o.totalCents * (1 + o.vatPct / 100)), late: !!o.invoiceNumber && !o.paidOn && !!o.dueOn && o.dueOn < dToday() });
+// Relevé mensuel d'un délégué (mêmes règles que le serveur).
+function dStatement(month, userName) {
+  const clients = [];
+  const add = (o, row) => {
+    let g = clients.find((x) => x.key === o.clientId);
+    if (!g) clients.push((g = { key: o.clientId, name: o.client.name, number: o.client.number, rows: [], totalCents: 0 }));
+    g.rows.push(row);
+    g.totalCents += row.amountCents;
+  };
+  for (const o of dState.orders.filter((x) => x.userName === userName)) {
+    if (o.invoiceNumber && o.status !== 'annulee' && o.invoicedOn.startsWith(month)) {
+      add(o, { type: 'facture', number: o.invoiceNumber, date: o.invoicedOn, orderNumber: o.number, amountCents: o.totalCents, reason: '' });
+    }
+    for (const n of o.creditNotes || []) {
+      if (n.createdOn.startsWith(month)) add(o, { type: 'credit', number: n.number, date: n.createdOn, orderNumber: o.invoiceNumber, amountCents: -n.amountCents, reason: n.reason });
+    }
+  }
+  clients.sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+  const all = clients.flatMap((c) => c.rows);
+  const sum = (type) => all.filter((r) => r.type === type).reduce((t, r) => t + r.amountCents, 0);
+  return { delegate: userName, month, clients, invoicesCents: sum('facture'), creditsCents: sum('credit'),
+    totalCents: sum('facture') + sum('credit'), invoiceCount: all.filter((r) => r.type === 'facture').length };
+}
 function dCredit(c) {
   const outstandingCents = dState.orders.filter((o) => o.clientId === c.id && o.status !== 'annulee' && !o.paidOn)
-    .reduce((t, o) => t + Math.round(o.totalCents * (1 + o.vatPct / 100)), 0);
+    .reduce((t, o) => t + Math.round((o.totalCents - (o.creditNotes || []).reduce((x, n) => x + n.amountCents, 0)) * (1 + o.vatPct / 100)), 0);
   return { limitCents: c.creditLimitCents ?? null, outstandingCents, onHold: !!c.onHold };
 }
 function dFilterOrders(query) {
@@ -82,7 +105,7 @@ async function api(path, { method = 'GET', body } = {}) {
 
   // Commandes
   if (route === '/orders') return { orders: dFilterOrders(query).map(dOrder) };
-  if ((m = route.match(/^\/orders\/(\d+)$/))) { const o = dFind(S.orders, m[1], 'Commande'); return { order: dOrder(o), lines: o.lines, hasProof: !!o.proof }; }
+  if ((m = route.match(/^\/orders\/(\d+)$/))) { const o = dFind(S.orders, m[1], 'Commande'); return { order: dOrder(o), lines: o.lines, hasProof: !!o.proof, creditNotes: o.creditNotes || [] }; }
   if ((m = route.match(/^\/orders\/(\d+)\/proof$/))) {
     const o = dFind(S.orders, m[1], 'Commande');
     if (!o.proof) throw dErr(404, 'Pas de preuve de livraison pour cette commande.');
@@ -98,6 +121,27 @@ async function api(path, { method = 'GET', body } = {}) {
         dueOn: new Date(Date.now() + (Number(S.settings.payment_days) || 0) * 86400e3).toISOString().slice(0, 10) });
     }
     return done({ order: dOrder(o) });
+  }
+  if ((m = route.match(/^\/admin\/orders\/(\d+)\/credit-note$/))) {
+    const o = dFind(S.orders, m[1], 'Commande');
+    const amount = Math.round(Number(body.amountCents)) || 0;
+    const already = (o.creditNotes || []).reduce((t, n) => t + n.amountCents, 0);
+    if (!o.invoiceNumber) throw dErr(400, 'Une note de crédit se rattache à une commande facturée.');
+    if (!(amount > 0)) throw dErr(400, 'Montant invalide.');
+    if (already + amount > o.totalCents) throw dErr(400, `Le total des notes de crédit dépasserait la facture (reste ${dEuros(o.totalCents - already)} HT).`);
+    const seq = (Number(S.settings.credit_seq) || 0) + 1;
+    S.settings.credit_seq = String(seq);
+    const number = `NC-${new Date().getFullYear()}-${String(seq).padStart(5, '0')}`;
+    (o.creditNotes ||= []).push({ number, amountCents: amount, reason: String(body.reason || ''), createdOn: dToday() });
+    return done({ number });
+  }
+  if (route === '/admin/statements') {
+    const month = /^\d{4}-\d{2}$/.test(query.get('month') || '') ? query.get('month') : dToday().slice(0, 7);
+    const names = [...new Set(S.orders.map((o) => o.userName))].sort((a, b) => a.localeCompare(b, 'fr'));
+    return { month, delegates: names.map((n) => {
+      const st = dStatement(month, n);
+      return { name: n, clients: st.clients.length, invoiceCount: st.invoiceCount, invoicesCents: st.invoicesCents, creditsCents: st.creditsCents, totalCents: st.totalCents };
+    }) };
   }
   if (route === '/admin/credit') {
     return { clients: [...S.clients].sort((a, b) => a.name.localeCompare(b.name, 'fr')).map((c) => ({ id: c.id, name: c.name, number: c.number, ...dCredit(c),
@@ -420,6 +464,16 @@ async function dExport(url) {
     const chunks = [];
     const name = kind === 'facture' ? o.invoiceNumber : kind === 'livraison' ? `BL-${o.number}` : o.number;
     return { filename: `${name}.pdf`, data: await new Promise((resolve) => {
+      doc.on('data', (c) => chunks.push(c));
+      doc.on('end', () => resolve(new Blob(chunks, { type: 'application/pdf' })));
+    }) };
+  }
+  if (route === '/admin/statements/pdf') {
+    const PDFDocument = await dScript('pdfkit.standalone.js', 'PDFDocument');
+    const st = dStatement(query.get('month'), query.get('name'));
+    const doc = statementPdf(st, S.settings, null, PDFDocument);
+    const chunks = [];
+    return { filename: `releve-${st.month}-${st.delegate.replace(/\s+/g, '-')}.pdf`, data: await new Promise((resolve) => {
       doc.on('data', (c) => chunks.push(c));
       doc.on('end', () => resolve(new Blob(chunks, { type: 'application/pdf' })));
     }) };

@@ -101,6 +101,10 @@ Supprimer un délégué conserve ses commandes et ses clients.
   la commande passe en « Livrée ». Signature et photo se consultent dans la commande, et le bon de livraison PDF reprend la signature.
 - **Factures** : « Créer la facture » dans une commande attribue un numéro à la suite et une échéance (délai réglable dans
   Paramètres). L'onglet « Factures et crédit » suit les factures à payer, en retard, payées, et les rappels notés.
+- **Notes de crédit** : créées depuis une commande facturée (montant HT, motif), numérotées à la suite. Elles diminuent
+  l'encours du client et apparaissent sur le relevé du délégué.
+- **Relevés des délégués** : onglet « Relevés délégués ». Pour un mois, un PDF par délégué : son nom, puis client par client
+  les factures et notes de crédit du mois, le total du client, et le total général. Montants hors TVA.
 - **Limite de crédit** : réglée dans la fiche du client. L'encours compte les commandes non annulées et non payées, TVA comprise.
   Une commande est refusée si l'encours plus cette commande dépasse la limite, ou si le client est mis « en attente ».
 

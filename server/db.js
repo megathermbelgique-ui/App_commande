@@ -160,6 +160,7 @@ const DEFAULT_SETTINGS = {
   company_iban: '',
   payment_days: '30',
   invoice_seq: '0',
+  credit_seq: '0',
 };
 
 function normalize(s) {
@@ -198,6 +199,14 @@ function open(file) {
   addColumn('orders', 'reminders', 'INTEGER NOT NULL DEFAULT 0');
   addColumn('orders', 'last_reminder_on', "TEXT NOT NULL DEFAULT ''");
   addColumn('orders', 'delivered_at', "TEXT NOT NULL DEFAULT ''");
+  db.exec(`CREATE TABLE IF NOT EXISTS credit_notes (
+    id INTEGER PRIMARY KEY,
+    number TEXT NOT NULL,
+    order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    amount_cents INTEGER NOT NULL,        -- montant HT crédité au client
+    reason TEXT NOT NULL DEFAULT '',
+    created_on TEXT NOT NULL
+  )`);
   db.exec(`CREATE TABLE IF NOT EXISTS delivery_proofs (
     order_id INTEGER PRIMARY KEY REFERENCES orders(id) ON DELETE CASCADE,
     received_by TEXT NOT NULL DEFAULT '',

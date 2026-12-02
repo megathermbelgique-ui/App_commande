@@ -111,6 +111,7 @@ function login(message = '') {
 const TABS = {
   commandes: ['Commandes', ordersTab],
   factures: ['Factures et crédit', invoicesTab],
+  releves: ['Relevés délégués', statementsTab],
   articles: ['Articles et prix', productsTab],
   categories: ['Catégories', categoriesTab],
   clients: ['Clients et remises', clientsTab],
@@ -182,7 +183,7 @@ async function ordersTab() {
 }
 
 async function orderModal(id) {
-  const { order: o, lines, hasProof } = await api(`/orders/${id}`);
+  const { order: o, lines, hasProof, creditNotes = [] } = await api(`/orders/${id}`);
   const proof = hasProof ? (await api(`/orders/${id}/proof`)).proof : null;
   const c = o.client;
   const hasDel = c.del_address || c.del_city;
@@ -238,11 +239,15 @@ async function orderModal(id) {
             h('span', {}, h('b', {}, o.invoiceNumber), ` du ${frDay(o.invoicedOn)} · échéance ${frDay(o.dueOn)} · `, payChip(o),
               o.lastReminderOn ? ` · dernier rappel le ${frDay(o.lastReminderOn)}` : ''),
             fileLink('btn small', `/api/admin/orders/${o.id}/invoice.pdf?dl=1`, 'Facture PDF'),
+            h('button', { class: 'btn small', type: 'button', onclick: () => creditNoteModal(o, () => { dlg.close(); reload(); orderModal(id).catch(oops); }) }, 'Note de crédit…'),
             o.paidOn ? h('button', { class: 'btn small', type: 'button', onclick: act({ paid: false }) }, 'Annuler le paiement')
               : [h('button', { class: 'btn small', type: 'button', onclick: act({ reminder: true }) }, 'Noter un rappel'),
                  h('button', { class: 'btn small primary', type: 'button', onclick: act({ paid: true }) }, 'Marquer payée')])
         : h('div', { class: 'toolbar', style: { margin: 0 } }, h('span', { class: 'muted' }, 'Pas encore facturée.'),
             h('button', { class: 'btn small primary', type: 'button', onclick: act(undefined, `/admin/orders/${o.id}/invoice`, 'POST') }, 'Créer la facture'))),
+    creditNotes.length ? h('fieldset', {}, h('legend', {}, 'Notes de crédit'),
+      table(['N°', 'Date', 'Motif', { num: 'Montant HT' }], creditNotes.map((n) => h('tr', {},
+        h('td', {}, h('b', {}, n.number)), h('td', {}, frDay(n.createdOn)), h('td', {}, n.reason || '—'), h('td', { class: 'num' }, `- ${eur(n.amountCents)}`))))) : null,
     h('fieldset', {}, h('legend', {}, 'Livraison'),
       proof
         ? [h('p', {}, 'Reçu par ', h('b', {}, proof.receivedBy), ` le ${frDate(proof.createdAt)}`, proof.userName ? ` · livreur : ${proof.userName}` : ''),
@@ -255,6 +260,42 @@ async function orderModal(id) {
     fileLink('btn', `/api/admin/orders/export?id=${o.id}`, 'Excel'),
     fileLink('btn primary', `/api/orders/${o.id}/pdf?dl=1`, 'Bon de commande PDF'),
   ] });
+}
+
+function creditNoteModal(o, after) {
+  const rest = o.totalCents - (o.creditedCents || 0);
+  const amount = text('', { required: true, inputmode: 'decimal', placeholder: `au plus ${euroIn(rest)}` });
+  const reason = text('', { placeholder: 'ex. retour de marchandise, erreur de prix' });
+  modal(`Note de crédit sur ${o.invoiceNumber}`, [
+    h('p', { class: 'muted' }, `Facture de ${eur(o.totalCents)} HT`, o.creditedCents ? `, déjà créditée de ${eur(o.creditedCents)}` : '',
+      '. La note de crédit reçoit un numéro à la suite et ne peut plus être supprimée.'),
+    h('div', { class: 'grid2' }, f('Montant HT à créditer (€) *', amount), f('Motif', reason)),
+  ], { saveLabel: 'Créer la note de crédit', onSave: async () => {
+    const cents = euroOut(amount.value);
+    if (!cents) throw new Error('Montant invalide.');
+    await api(`/admin/orders/${o.id}/credit-note`, { method: 'POST', body: { amountCents: cents, reason: reason.value } });
+    after();
+  } });
+}
+
+// ---------- Relevés mensuels des délégués ----------
+let statementMonth = new Date().toISOString().slice(0, 7);
+async function statementsTab() {
+  const { month, delegates } = await api('/admin/statements?month=' + statementMonth);
+  const picker = h('input', { type: 'month', value: month, onchange: () => { if (picker.value) { statementMonth = picker.value; reload(); } } });
+  const link = (d, dl) => `/api/admin/statements/pdf?month=${month}&name=${encodeURIComponent(d.name)}${dl ? '&dl=1' : ''}`;
+  main.replaceChildren(
+    h('div', { class: 'toolbar' }, h('h2', {}, 'Relevés mensuels des délégués'), h('label', { class: 'check' }, 'Mois', picker)),
+    table(['Délégué', { num: 'Clients facturés' }, { num: 'Factures' }, { num: 'Factures HT' }, { num: 'Notes de crédit HT' }, { num: 'Total HT' }, 'Relevé'],
+      delegates.map((d) => h('tr', {},
+        h('td', {}, h('b', {}, d.name)), h('td', { class: 'num' }, d.clients), h('td', { class: 'num' }, d.invoiceCount),
+        h('td', { class: 'num' }, eur(d.invoicesCents)), h('td', { class: 'num' }, d.creditsCents ? eur(d.creditsCents) : '—'),
+        h('td', { class: 'num' }, h('b', {}, eur(d.totalCents))),
+        h('td', {}, fileLink('btn small primary', link(d, true), 'Télécharger le PDF')))), 'Aucun délégué.'),
+    h('p', { class: 'muted', style: { marginTop: '12px' } },
+      'Le relevé reprend, pour le mois choisi, les factures et les notes de crédit des commandes prises par le délégué, client par client, ',
+      'avec le total de chaque client et le total général. Montants hors TVA. Une facture compte dans le mois de sa date de facture, ',
+      'une note de crédit dans le mois où elle est créée.'));
 }
 
 // ---------- Factures et crédit ----------

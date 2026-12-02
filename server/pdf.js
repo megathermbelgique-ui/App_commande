@@ -209,4 +209,77 @@ function orderPdf(order, lines, settings, out, Doc = PDFDocument, opts = {}) {
   return doc;
 }
 
-module.exports = { orderPdf };
+const MONTHS = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre'];
+
+// Relevé mensuel d'un délégué : pour chaque client, ses factures et notes de crédit, le total du client,
+// puis le total général. Montants hors TVA.
+function statementPdf(data, settings, out, Doc = PDFDocument) {
+  const [year, month] = data.month.split('-');
+  const period = `${MONTHS[Number(month) - 1]} ${year}`;
+  const doc = new Doc({ size: 'A4', margin: 40, info: { Title: `Relevé ${period} — ${data.delegate}` } });
+  if (out) doc.pipe(out);
+  const L = 40;
+  const R = 555;
+  let y = 40;
+  doc.font('Helvetica-Bold').fontSize(16).fillColor('#000').text(data.delegate, L, y, { width: 300 });
+  doc.font('Helvetica').fontSize(10).fillColor('#444').text('Délégué', L, y + 20);
+  doc.fillColor('#000').font('Helvetica-Bold').fontSize(14).text('RELEVÉ DE FACTURATION', 300, y, { width: 255, align: 'right' });
+  doc.font('Helvetica').fontSize(11).text(period.charAt(0).toUpperCase() + period.slice(1), 300, y + 19, { width: 255, align: 'right' });
+  doc.fontSize(9).fillColor('#666').text(settings.company_name || '', 300, y + 35, { width: 255, align: 'right' });
+  y = 100;
+  const room = (h) => {
+    if (y + h > 780) {
+      doc.addPage();
+      y = 40;
+    }
+  };
+  const cols = [[L + 14, 110], [164, 70], [240, 200], [445, 110]];
+  if (!data.clients.length) {
+    doc.fillColor('#000').fontSize(11).text('Aucune facture ni note de crédit sur cette période.', L, y);
+    y += 30;
+  }
+  data.clients.forEach((c, i) => {
+    room(60);
+    doc.rect(L, y, R - L, 20).fill('#222');
+    doc.fillColor('#fff').font('Helvetica-Bold').fontSize(10)
+      .text(`${i + 1}. ${c.name}` + (c.number ? `  —  n° client ${c.number}` : ''), L + 6, y + 6, { width: R - L - 12 });
+    y += 24;
+    doc.fillColor('#666').font('Helvetica-Bold').fontSize(8);
+    ['N° du document', 'Date', 'Détail', 'Montant HT'].forEach((t, k) =>
+      doc.text(t.toUpperCase(), cols[k][0], y, { width: cols[k][1], align: k === 3 ? 'right' : 'left' }));
+    y += 13;
+    for (const r of c.rows) {
+      const detail = r.type === 'facture' ? `Facture — commande ${r.orderNumber}`
+        : `Note de crédit sur ${r.orderNumber}` + (r.reason ? ` — ${r.reason}` : '');
+      doc.font('Helvetica').fontSize(9.5);
+      const h = Math.max(13, doc.heightOfString(detail, { width: cols[2][1] }) + 3);
+      room(h + 20);
+      doc.fillColor(r.type === 'credit' ? '#a12622' : '#000');
+      doc.text(r.number, cols[0][0], y, { width: cols[0][1] });
+      doc.text(frDay(r.date), cols[1][0], y, { width: cols[1][1] });
+      doc.text(detail, cols[2][0], y, { width: cols[2][1] });
+      doc.text(eur(r.amountCents), cols[3][0], y, { width: cols[3][1], align: 'right' });
+      y += h;
+    }
+    doc.moveTo(350, y + 1).lineTo(R, y + 1).strokeColor('#999').stroke();
+    doc.fillColor('#000').font('Helvetica-Bold').fontSize(10);
+    doc.text(`Total ${c.name}`, L + 14, y + 6, { width: 400 });
+    doc.text(eur(c.totalCents), cols[3][0], y + 6, { width: cols[3][1], align: 'right' });
+    y += 34;
+  });
+  room(80);
+  doc.rect(L, y, R - L, 62).fill('#f0f0f0');
+  const line = (label, value, dy, bold) => {
+    doc.fillColor('#000').font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(bold ? 12 : 10);
+    doc.text(label, L + 10, y + dy, { width: 350 });
+    doc.text(value, cols[3][0], y + dy, { width: cols[3][1], align: 'right' });
+  };
+  line(`Factures (${data.invoiceCount})`, eur(data.invoicesCents), 8);
+  line('Notes de crédit', eur(data.creditsCents), 23);
+  line(`Total de tous les clients — ${period}`, eur(data.totalCents), 41, true);
+  doc.font('Helvetica').fontSize(8).fillColor('#666').text('Montants hors TVA.', L, y + 70);
+  doc.end();
+  return doc;
+}
+
+module.exports = { orderPdf, statementPdf };
