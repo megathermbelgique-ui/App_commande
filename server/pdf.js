@@ -107,6 +107,9 @@ function orderPdf(order, lines, settings, out, Doc = PDFDocument, opts = {}) {
   };
   header();
 
+  // Articles retirés de la commande (rupture) : listés à part, ni livrés ni facturés.
+  const removed = lines.filter((l) => l.removed);
+  lines = lines.filter((l) => !l.removed);
   // Les articles d'une implantation sont regroupés sous son nom.
   const groups = [];
   for (const l of lines) {
@@ -151,6 +154,18 @@ function orderPdf(order, lines, settings, out, Doc = PDFDocument, opts = {}) {
     }
   }
   doc.moveTo(L, y).lineTo(R, y).strokeColor('#222').stroke();
+  if (removed.length && kind !== 'facture') {
+    room(30 + removed.length * 14);
+    y += 10;
+    doc.fillColor('#a12622').font('Helvetica-Bold').fontSize(9).text('ARTICLES RETIRÉS DE LA COMMANDE — NON LIVRÉS, NON FACTURÉS', L, y);
+    y += 14;
+    doc.font('Helvetica').fontSize(9);
+    for (const l of removed) {
+      doc.text(`${l.ref} — ${l.name} (${l.qty} × ${l.unitLabel})` + (l.removed_reason ? ` : ${l.removed_reason}` : ''), L + 3, y, { width: R - L - 6 });
+      y = doc.y + 2;
+    }
+    doc.fillColor('#000');
+  }
 
   if (y > 640) {
     doc.addPage();
@@ -277,9 +292,47 @@ function statementPdf(data, settings, out, Doc = PDFDocument) {
   line(`Factures (${data.invoiceCount})`, eur(data.invoicesCents), 8);
   line('Notes de crédit', eur(data.creditsCents), 23);
   line(`Total de tous les clients — ${period}`, eur(data.totalCents), 41, true);
-  doc.font('Helvetica').fontSize(8).fillColor('#666').text('Montants hors TVA.', L, y + 70);
+  if (data.commissionPct) {
+    doc.font('Helvetica-Bold').fontSize(11).fillColor('#000');
+    doc.text(`Commission (${pctText(data.commissionPct)} du total)`, L + 10, y + 72, { width: 350 });
+    doc.text(eur(data.commissionCents), cols[3][0], y + 72, { width: cols[3][1], align: 'right' });
+  }
+  doc.font('Helvetica').fontSize(8).fillColor('#666').text('Montants hors TVA.', L, y + (data.commissionPct ? 92 : 70));
   doc.end();
   return doc;
 }
 
-module.exports = { orderPdf, statementPdf };
+// Lettre de rappel de paiement. info : { level, dueCents, daysLate }
+function reminderPdf(order, settings, out, Doc = PDFDocument, info = {}) {
+  const doc = new Doc({ size: 'A4', margin: 50, info: { Title: `Rappel ${order.invoice_number}` } });
+  if (out) doc.pipe(out);
+  const c = order.client;
+  doc.font('Helvetica-Bold').fontSize(15).text(settings.company_name || '', 50, 50);
+  doc.font('Helvetica').fontSize(9).fillColor('#444').text(
+    [settings.company_address, settings.company_vat && 'TVA : ' + settings.company_vat, settings.company_phone, settings.company_email].filter(Boolean).join('\n'), 50, 72, { width: 250 });
+  doc.fillColor('#000').fontSize(11).text(
+    [c.name, c.accounting_name && `À l'attention de ${c.accounting_name}`, c.hq_address, [c.hq_zip, c.hq_city].filter(Boolean).join(' ')].filter(Boolean).join('\n'), 330, 130, { width: 215 });
+  doc.font('Helvetica-Bold').fontSize(14).text(`RAPPEL DE PAIEMENT${info.level > 1 ? ` N° ${info.level}` : ''}`, 50, 230);
+  doc.font('Helvetica').fontSize(11).text(`Le ${frDay(new Date().toISOString().slice(0, 10))}`, 50, 250);
+  doc.text(
+    `Madame, Monsieur,\n\nSauf erreur de notre part, la facture ci-dessous reste impayée à ce jour`
+    + (info.daysLate ? `, ${info.daysLate} jour${info.daysLate > 1 ? 's' : ''} après son échéance` : '') + '.', 50, 290, { width: 495 });
+  let y = doc.y + 18;
+  doc.rect(50, y, 495, 20).fill('#222');
+  doc.fillColor('#fff').font('Helvetica-Bold').fontSize(9);
+  [['FACTURE', 56, 130], ['DATE', 190, 90], ['ÉCHÉANCE', 285, 90], ['RESTE DÛ (TVA COMPRISE)', 380, 159]].forEach(([t, x, w], k) =>
+    doc.text(t, x, y + 6, { width: w, align: k === 3 ? 'right' : 'left' }));
+  y += 26;
+  doc.fillColor('#000').font('Helvetica').fontSize(11);
+  doc.text(order.invoice_number, 56, y, { width: 130 }).text(frDay(order.invoiced_on), 190, y, { width: 90 }).text(frDay(order.due_on), 285, y, { width: 90 });
+  doc.font('Helvetica-Bold').text(eur(info.dueCents ?? 0), 380, y, { width: 159, align: 'right' });
+  doc.font('Helvetica').text(
+    `Nous vous remercions de bien vouloir régler ce montant dans les meilleurs délais`
+    + (settings.company_iban ? `, sur le compte ${settings.company_iban}` : '') + `, en mentionnant la communication ${order.invoice_number}.`
+    + `\n\nSi votre paiement a croisé ce courrier, veuillez ne pas en tenir compte.\n\nVeuillez agréer, Madame, Monsieur, nos salutations distinguées.\n\n${settings.company_name || ''}`,
+    50, y + 40, { width: 495 });
+  doc.end();
+  return doc;
+}
+
+module.exports = { orderPdf, statementPdf, reminderPdf };

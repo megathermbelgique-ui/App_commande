@@ -1,5 +1,6 @@
 'use strict';
 const crypto = require('node:crypto');
+const { PERMISSIONS } = require('./db');
 
 const SESSION_DAYS = 180; // « se souvenir de moi » : pas de reconnexion pendant 6 mois
 const COOKIE = 'sid';
@@ -104,7 +105,13 @@ module.exports = function createAuth(store) {
 };
 
 function publicUser(u) {
-  return { id: u.id, username: u.username, name: u.name, role: u.role, active: !!u.active };
+  let permissions = [];
+  try {
+    permissions = JSON.parse(u.permissions || '[]');
+  } catch {}
+  return { id: u.id, username: u.username, name: u.name, role: u.role, active: !!u.active,
+    permissions: u.role === 'admin' ? Object.keys(PERMISSIONS) : u.role === 'bureau' ? permissions : [],
+    commissionPct: u.commission_pct || 0 };
 }
 
 module.exports.hashPassword = hashPassword;

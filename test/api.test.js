@@ -9,6 +9,8 @@ const seed = require('../server/seed');
 
 let base;
 let server;
+let app;
+let db;
 const jars = {};
 
 async function call(who, method, path, body) {
@@ -30,7 +32,9 @@ test.before(async () => {
   seed(store);
   store.q("INSERT INTO users(username, name, password_hash, role) VALUES ('jean', 'Jean', ?, 'delegue')").run(hashPassword('jean-password'));
   store.q("INSERT INTO users(username, name, password_hash, role) VALUES ('lea', 'Léa', ?, 'delegue')").run(hashPassword('lea-password'));
-  server = createApp(store).listen(0);
+  db = store;
+  app = createApp(store);
+  server = app.listen(0);
   base = `http://localhost:${server.address().port}/api`;
   assert.equal((await call('admin', 'POST', '/login', { username: 'admin', password: 'admin-password' })).status, 200);
   assert.equal((await call('jean', 'POST', '/login', { username: 'jean', password: 'jean-password' })).status, 200);
@@ -292,9 +296,13 @@ test('facture, rappel, livraison signée', async () => {
   assert.ok(inv.dueOn > inv.invoicedOn);
   assert.equal((await call('admin', 'POST', `/admin/orders/${o.id}/invoice`)).data.order.invoiceNumber, inv.invoiceNumber); // pas de second numéro
   assert.equal((await call('admin', 'GET', `/admin/orders/${o.id}/invoice.pdf`)).data.subarray(0, 5).toString(), '%PDF-');
-  assert.equal((await call('admin', 'PATCH', `/admin/orders/${o.id}`, { reminder: true })).status, 400); // déjà payée
+  assert.equal((await call('admin', 'POST', `/admin/orders/${o.id}/reminder`)).status, 400); // déjà payée
   await call('admin', 'PATCH', `/admin/orders/${o.id}`, { paid: false });
-  assert.equal((await call('admin', 'PATCH', `/admin/orders/${o.id}`, { reminder: true })).data.order.reminders, 1);
+  // sans e-mail configuré : le rappel est compté, et on sait qu'il n'est pas parti
+  const manual = (await call('admin', 'POST', `/admin/orders/${o.id}/reminder`)).data;
+  assert.deepEqual([manual.order.reminders, manual.emailed], [1, false]);
+  assert.match(manual.reason, /pas configuré/);
+  assert.equal((await call('admin', 'GET', `/admin/orders/${o.id}/reminder.pdf`)).data.subarray(0, 5).toString(), '%PDF-');
 
   // Livreur : ne prend pas de commande, voit la tournée, fait signer.
   await call('admin', 'POST', '/admin/users', { username: 'luc', name: 'Luc Livreur', password: 'luc-password', role: 'livreur' });
@@ -347,4 +355,111 @@ test('note de crédit et relevé mensuel du délégué', async () => {
   const pdf = await call('admin', 'GET', `/admin/statements/pdf?month=${month}&name=${encodeURIComponent('Léa')}`);
   assert.equal(pdf.data.subarray(0, 5).toString(), '%PDF-');
   assert.equal((await call('lea', 'GET', `/admin/statements?month=${month}`)).status, 403);
+});
+
+test('rôle bureau : accès limités aux permissions accordées', async () => {
+  await call('admin', 'POST', '/admin/users', { username: 'nina', name: 'Nina Bureau', password: 'nina-password', role: 'bureau', permissions: ['commandes', 'articles'] });
+  assert.equal((await call('nina', 'POST', '/login', { username: 'nina', password: 'nina-password' })).status, 200);
+  assert.deepEqual((await call('nina', 'GET', '/me')).data.user.permissions, ['commandes', 'articles']);
+  assert.equal((await call('nina', 'GET', '/orders')).status, 200);
+  assert.equal((await call('nina', 'GET', '/admin/products')).status, 200);
+  assert.equal((await call('nina', 'GET', '/admin/statements')).status, 403);   // chiffres des délégués
+  assert.equal((await call('nina', 'GET', '/admin/stats')).status, 403);
+  assert.equal((await call('nina', 'GET', '/admin/users')).status, 403);
+  assert.equal((await call('nina', 'PUT', '/admin/settings', { franco_cents: 1 })).status, 403);
+  const o = (await call('admin', 'GET', '/orders')).data.orders[0];
+  assert.equal((await call('nina', 'PATCH', `/admin/orders/${o.id}`, { paid: true })).status, 403); // pas d'accès factures
+  // sans l'accès « clients », elle ne change pas une remise
+  const c = (await call('nina', 'PUT', '/clients/4', { name: 'Matériaux Échantillon', discountPct: 50 })).data.client;
+  assert.equal(c.discountPct, 0);
+  // un compte « identifiants » ne crée pas de compte bureau ni admin
+  await call('admin', 'PUT', `/admin/users/${(await call('admin', 'GET', '/admin/users')).data.users.find((u) => u.username === 'nina').id}`, { role: 'bureau', permissions: ['identifiants'] });
+  assert.equal((await call('nina', 'POST', '/admin/users', { username: 'x1', password: 'x1-password', role: 'admin' })).status, 403);
+  assert.equal((await call('nina', 'POST', '/admin/users', { username: 'x2', password: 'x2-password', role: 'delegue', commissionPct: 50 })).status, 201);
+  assert.equal((await call('admin', 'GET', '/admin/users')).data.users.find((u) => u.username === 'x2').commissionPct, 0);
+});
+
+test('prix d\'achat : réservés à l\'accès « achats », jamais envoyés à l\'application', async () => {
+  const p = (await call('admin', 'GET', '/admin/products/7')).data.product;
+  p.units.find((u) => u.unit === 'piece').costCents = 600;
+  await call('admin', 'PUT', '/admin/products/7', p);
+  assert.equal((await call('admin', 'GET', '/admin/products/7')).data.product.units.find((u) => u.unit === 'piece').costCents, 600);
+  const nina = (await call('admin', 'GET', '/admin/users')).data.users.find((u) => u.username === 'nina');
+  await call('admin', 'PUT', `/admin/users/${nina.id}`, { role: 'bureau', permissions: ['articles'] });
+  const seen = (await call('nina', 'GET', '/admin/products/7')).data.product;
+  assert.equal('costCents' in seen.units[0], false);
+  await call('nina', 'PUT', '/admin/products/7', { ...seen, name: seen.name + ' bis' }); // elle modifie la fiche sans effacer le prix d'achat
+  assert.equal((await call('admin', 'GET', '/admin/products/7')).data.product.units.find((u) => u.unit === 'piece').costCents, 600);
+  const quote = (await call('lea', 'POST', '/quote', { clientId: 4, lines: [{ productId: 7, unit: 'piece', qty: 1 }] })).data;
+  assert.equal(JSON.stringify(quote).includes('cost'), false);
+  assert.equal(JSON.stringify((await call('lea', 'GET', '/products/7')).data).includes('cost'), false);
+});
+
+test('rupture de stock : article signalé et non commandable, jusqu\'à la date de retour', async () => {
+  await call('admin', 'POST', '/admin/products/8/stock', { out: true });
+  assert.equal((await call('lea', 'GET', '/products/8')).data.product.outOfStock, true);
+  const lines = [{ productId: 8, unit: 'boite', qty: 80 }];
+  const quote = (await call('lea', 'POST', '/quote', { clientId: 4, lines })).data;
+  assert.deepEqual([quote.lines[0].outOfStock, quote.canOrder], [true, false]);
+  assert.match((await call('lea', 'POST', '/orders', { clientId: 4, lines })).data.error, /rupture de stock/);
+  await call('admin', 'POST', '/admin/products/8/stock', { out: true, backOn: '2020-01-01' }); // date de retour passée
+  assert.equal((await call('lea', 'GET', '/products/8')).data.product.outOfStock, false);
+  await call('admin', 'POST', '/admin/products/8/stock', { out: false });
+});
+
+test('article retiré d\'une commande : total recalculé, délégué informé, non facturé', async () => {
+  const made = (await call('lea', 'POST', '/orders', { clientId: 4, lines: [{ productId: 7, unit: 'piece', qty: 60 }, { productId: 20, unit: 'carton', qty: 2 }] })).data.order;
+  const before = (await call('lea', 'GET', `/orders/${made.id}`)).data;
+  const line = before.lines.find((l) => l.ref === 'DEMO-007');
+  assert.equal((await call('lea', 'POST', `/admin/orders/${made.id}/lines/${line.id}/remove`, {})).status, 403);
+  const r = (await call('admin', 'POST', `/admin/orders/${made.id}/lines/${line.id}/remove`, { reason: 'Rupture chez le fournisseur' })).data;
+  assert.equal(r.order.totalCents, made.totalCents - line.totalCents);
+  const after = (await call('lea', 'GET', `/orders/${made.id}`)).data;
+  assert.deepEqual([after.order.removedCount, after.lines.find((l) => l.id === line.id).removedReason], [1, 'Rupture chez le fournisseur']);
+  assert.ok(after.order.changedAt);
+  await call('admin', 'POST', `/admin/orders/${made.id}/invoice`);
+  assert.equal((await call('admin', 'POST', `/admin/orders/${made.id}/lines/${line.id}/restore`, {})).status, 400); // facturée
+});
+
+test('rappels automatiques par e-mail, tous les N jours après l\'échéance', async () => {
+  const mail = require('../server/mail');
+  process.env.SMTP_URL = 'json:';
+  const o = (await call('admin', 'GET', '/orders?client=4')).data.orders[0];
+  const past = (n) => new Date(Date.now() - n * 86400e3).toISOString().slice(0, 10);
+  db.q('UPDATE orders SET due_on = ?, reminders = 0, last_reminder_on = ? WHERE id = ?').run(past(20), '', o.id);
+  db.q("UPDATE orders SET paid_on = ? WHERE id != ? AND invoice_number != ''").run(past(1), o.id); // les autres factures sont réglées
+  await call('admin', 'PUT', '/admin/settings', { reminder_auto: false, reminder_days: 15 });
+  assert.equal(await app.locals.runAutoReminders(), 0); // désactivé
+  await call('admin', 'PUT', '/admin/settings', { reminder_auto: true });
+  assert.equal(await app.locals.runAutoReminders(), 1); // 20 jours de retard >= 15
+  const sent = JSON.parse(mail.last.message);
+  assert.match(sent.subject, /Rappel de paiement n° 1/);
+  assert.equal(sent.to[0].address, 'info@materiaux-echantillon.example');
+  assert.deepEqual(sent.attachments.map((a) => a.filename.slice(0, 6)), ['rappel', 'FAC-20']);
+  assert.equal(await app.locals.runAutoReminders(), 0); // pas deux fois le même jour
+  db.q('UPDATE orders SET last_reminder_on = ? WHERE id = ?').run(past(15), o.id);
+  assert.equal(await app.locals.runAutoReminders(), 1); // 15 jours après le premier
+  assert.equal((await call('admin', 'GET', `/orders/${o.id}`)).data.order.reminders, 2);
+  const manual = (await call('admin', 'POST', `/admin/orders/${o.id}/reminder`)).data;
+  assert.equal(manual.emailed, true);
+  delete process.env.SMTP_URL;
+});
+
+test('statistiques : chiffre d\'affaires, coût d\'achat, commissions, charges et marge', async () => {
+  const month = new Date().toISOString().slice(0, 7);
+  const lea = (await call('admin', 'GET', '/admin/users')).data.users.find((u) => u.username === 'lea');
+  await call('admin', 'PUT', `/admin/users/${lea.id}`, { commissionPct: 4 });
+  await call('admin', 'POST', '/admin/charges', { month, label: 'Carburant', amountCents: 12000 });
+  const st = (await call('admin', 'GET', `/admin/stats?period=${month}`)).data;
+  const d = st.byDelegate.find((x) => x.name === 'Léa');
+  assert.equal(d.commissionCents, Math.round(d.revenueCents * 0.04));
+  assert.equal(st.revenueCents, st.invoicesCents - st.creditsCents);
+  assert.equal(st.costCents, 600 * 60 * 0); // la ligne DEMO-007 (seule avec un prix d'achat) a été retirée
+  assert.ok(st.linesWithoutCost > 0);
+  assert.equal(st.chargesCents, 12000);
+  assert.equal(st.marginCents, st.revenueCents - st.costCents - st.commissionsCents - 12000);
+  assert.equal(st.byCategory.reduce((t, c) => t + c.revenueCents, 0), st.invoicesCents);
+  const rel = (await call('admin', 'GET', `/admin/statements?month=${month}`)).data.delegates.find((x) => x.name === 'Léa');
+  assert.equal(rel.commissionCents, Math.round(rel.totalCents * 0.04));
+  assert.equal((await call('admin', 'GET', `/admin/stats?period=${month.slice(0, 4)}`)).data.revenueCents, st.revenueCents);
 });

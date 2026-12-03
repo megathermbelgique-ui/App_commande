@@ -3,14 +3,15 @@ process.removeAllListeners('warning'); // masque l'avertissement « SQLite exper
 const path = require('node:path');
 const crypto = require('node:crypto');
 const express = require('express');
-const { open, normalize, UNITS, UNIT_LABELS, STATUSES, STATUS_LABELS } = require('./db');
+const { open, normalize, UNITS, UNIT_LABELS, STATUSES, STATUS_LABELS, PERMISSIONS } = require('./db');
 const createAuth = require('./auth');
 const { hashPassword, publicUser } = createAuth;
 const createPricing = require('./pricing');
-const { orderPdf, statementPdf } = require('./pdf');
+const { orderPdf, statementPdf, reminderPdf } = require('./pdf');
 const { parseCsv } = require('./csv');
 const { readRows, sendWorkbook, headerKey } = require('./excel');
 const { deliveryProvince } = require('./provinces');
+const mail = require('./mail');
 
 const ROOT = path.join(__dirname, '..');
 
@@ -96,12 +97,16 @@ function createApp(store) {
     if (!roles.includes(req.user.role)) return res.status(403).json({ error: 'Accès non autorisé pour ce compte.' });
     next();
   });
-  const seller = role('admin', 'delegue');   // prise de commande : pas les livreurs
+  // Personnel du bureau : l'administrateur a tous les accès, un compte « bureau » ceux qu'on lui a accordés.
+  const isStaff = (u) => u.role === 'admin' || u.role === 'bureau';
+  const can = (u, perm) => u.role === 'admin' || (u.role === 'bureau' && publicUser(u).permissions.includes(perm));
+  const need = (perm) => (req, res, next) => (can(req.user, perm) ? next() : res.status(403).json({ error: "Votre compte n'a pas accès à cette partie." }));
+  const seller = role('admin', 'bureau', 'delegue');   // prise de commande : pas les livreurs
   const driver = role('admin', 'livreur');   // livraisons
   const today = () => new Date().toISOString().slice(0, 10);
 
   // ---------- Clients ----------
-  const canSee = (u, c) => u.role === 'admin' || c.delegate_id == null || c.delegate_id === u.id;
+  const canSee = (u, c) => isStaff(u) || c.delegate_id == null || c.delegate_id === u.id;
   const publicClient = (c, u) => {
     const out = { id: c.id, active: !!c.active, discountPct: c.discount_pct, delegateId: c.delegate_id,
       francoCents: c.franco_cents, createdAt: c.created_at, creditLimitCents: c.credit_limit_cents, onHold: !!c.on_hold };
@@ -110,7 +115,7 @@ function createApp(store) {
   };
   function loadClient(req, id) {
     const c = q('SELECT * FROM clients WHERE id = ?').get(Number(id));
-    if (!c || !canSee(req.user, c) || (!c.active && req.user.role !== 'admin')) {
+    if (!c || !canSee(req.user, c) || (!c.active && !isStaff(req.user))) {
       throw new HttpError(404, 'Client introuvable.');
     }
     return c;
@@ -119,7 +124,7 @@ function createApp(store) {
   api.get('/clients', seller, (req, res) => {
     const where = [];
     const args = [];
-    if (req.user.role !== 'admin') {
+    if (!isStaff(req.user)) {
       where.push('active = 1 AND (delegate_id IS NULL OR delegate_id = ?)');
       args.push(req.user.id);
     }
@@ -136,7 +141,7 @@ function createApp(store) {
   api.get('/clients/:id', seller, (req, res) => {
     const c = loadClient(req, req.params.id);
     const out = { client: publicClient(c, req.user), credit: pricing.credit(c) };
-    if (req.user.role === 'admin') {
+    if (isStaff(req.user)) {
       out.discounts = q(
         `SELECT d.kind, d.target_id AS targetId, d.pct,
            CASE d.kind WHEN 'product' THEN (SELECT ref || ' — ' || name FROM products WHERE id = d.target_id)
@@ -149,7 +154,7 @@ function createApp(store) {
 
   function saveClient(req, existing) {
     const b = req.body || {};
-    const isAdmin = req.user.role === 'admin';
+    const isAdmin = can(req.user, 'clients');
     const data = {};
     for (const f of CLIENT_FIELDS) data[f] = b[f] !== undefined ? str(b[f]) : existing ? existing[f] : '';
     if (!data.name) throw new HttpError(400, 'Le nom du client est obligatoire.');
@@ -239,7 +244,8 @@ function createApp(store) {
             ORDER BY CASE unit WHEN 'piece' THEN 0 ELSE 1 END, qty LIMIT 1) AS priceCents,
          (SELECT unit FROM product_units u WHERE u.product_id = p.id
             ORDER BY CASE unit WHEN 'piece' THEN 0 ELSE 1 END, qty LIMIT 1) AS unit,
-         (SELECT COUNT(*) FROM product_units u WHERE u.product_id = p.id) AS unitCount
+         (SELECT COUNT(*) FROM product_units u WHERE u.product_id = p.id) AS unitCount,
+         (p.stock_out = 1 AND (p.stock_back_on = '' OR p.stock_back_on >= date('now'))) AS outOfStock, p.stock_back_on AS stockBackOn
        FROM products p LEFT JOIN categories c ON c.id = p.category_id
        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
        ORDER BY p.name COLLATE NOCASE LIMIT 300`
@@ -302,21 +308,27 @@ function createApp(store) {
     const m = q('SELECT id, name, meters, extra_pct AS extraPct FROM implantations WHERE id = ? AND active = 1').get(Number(req.params.id));
     if (!m) throw new HttpError(404, 'Implantation introuvable.');
     const items = implantationItems(m.id);
-    const quote = pricing.quote(optionalClient(req), items.map((i) => ({ ...i, implantationId: m.id })));
+    const full = pricing.quote(optionalClient(req), items.map((i) => ({ ...i, implantationId: m.id })));
+    const out = new Set(full.lines.filter((l) => l.outOfStock).map((l) => `${l.productId}:${l.unit}`));
+    const quote = noCost({ ...full, lines: full.lines.filter((l) => !l.outOfStock) });
+    quote.totalCents = quote.lines.reduce((t, l) => t + l.totalCents, 0);
     const priced = new Set(quote.lines.map((l) => `${l.productId}:${l.unit}`));
     res.json({
       implantation: m,
       lines: quote.lines,
       totalCents: quote.totalCents,
       unavailable: items.filter((i) => !priced.has(`${i.productId}:${i.unit}`))
-        .map((i) => ({ ref: i.ref, name: i.name, qty: i.qty, unitLabel: UNIT_LABELS[i.unit] || i.unit })),
+        .map((i) => ({ ref: i.ref, name: i.name, qty: i.qty, unitLabel: UNIT_LABELS[i.unit] || i.unit,
+          reason: out.has(`${i.productId}:${i.unit}`) ? 'rupture de stock' : 'sans prix' })),
     });
   });
 
   // ---------- Panier / commandes ----------
+  // Le prix d'achat sert aux marges : il ne part jamais vers l'application.
+  const noCost = (quote) => ({ ...quote, lines: quote.lines.map(({ costCents, ...l }) => l) });
   api.post('/quote', seller, (req, res) => {
     const client = loadClient(req, req.body?.clientId);
-    res.json(pricing.quote(client, req.body?.lines));
+    res.json(noCost(pricing.quote(client, req.body?.lines)));
   });
 
   const publicOrder = (o) => ({
@@ -327,17 +339,19 @@ function createApp(store) {
     totalTtcCents: Math.round(o.total_cents * (1 + o.vat_pct / 100)),
     invoiceNumber: o.invoice_number, invoicedOn: o.invoiced_on, dueOn: o.due_on, paidOn: o.paid_on,
     late: !!o.invoice_number && !o.paid_on && !!o.due_on && o.due_on < today(),
-    reminders: o.reminders, lastReminderOn: o.last_reminder_on, deliveredAt: o.delivered_at,
+    reminders: o.reminders, lastReminderOn: o.last_reminder_on, deliveredAt: o.delivered_at, changedAt: o.changed_at,
+    removedCount: q('SELECT COUNT(*) AS n FROM order_lines WHERE order_id = ? AND removed = 1').get(o.id).n,
     creditedCents: q('SELECT COALESCE(SUM(amount_cents), 0) AS c FROM credit_notes WHERE order_id = ?').get(o.id).c,
   });
   const publicLine = (l) => ({
+    id: l.id, removed: !!l.removed, removedReason: l.removed_reason,
     productId: l.product_id, ref: l.ref, name: l.name, unit: l.unit, unitLabel: l.unitLabel, unitQty: l.unit_qty, qty: l.qty,
     baseCents: l.base_cents, discountPct: l.discount_pct, promo: !!l.promo, extraPct: l.extra_pct, netCents: l.net_cents,
     totalCents: l.total_cents, implantationId: l.implantation_id, implantationName: l.implantation_name,
   });
   function loadOrder(req, id) {
     const o = q('SELECT * FROM orders WHERE id = ?').get(Number(id));
-    const mine = req.user.role === 'admin' || o?.user_id === req.user.id
+    const mine = isStaff(req.user) || o?.user_id === req.user.id
       || (req.user.role === 'livreur' && ['preparation', 'expediee', 'livree'].includes(o?.status));
     if (!o || !mine) {
       throw new HttpError(404, 'Commande introuvable.');
@@ -355,6 +369,7 @@ function createApp(store) {
       const quote = pricing.quote(client, req.body?.lines);
       if (!quote.lines.length) throw new HttpError(400, 'Le panier est vide.');
       if (quote.credit?.blocked) throw new HttpError(400, quote.credit.reason);
+      if (quote.outOfStock.length) throw new HttpError(400, `Article(s) en rupture de stock : ${quote.outOfStock.join(', ')}. Retirez-les du panier.`);
       if (!quote.canOrder) {
         throw new HttpError(400, `Franco non atteint : il manque ${(quote.missingCents / 100).toFixed(2)} € HT.`);
       }
@@ -371,10 +386,10 @@ function createApp(store) {
       for (const l of quote.lines) {
         q(
           `INSERT INTO order_lines(order_id, product_id, ref, name, unit, unit_qty, qty, base_cents,
-             discount_pct, promo, net_cents, total_cents, implantation_id, implantation_name, extra_pct)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             discount_pct, promo, net_cents, total_cents, implantation_id, implantation_name, extra_pct, cost_cents)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(id, l.productId, l.ref, l.name, l.unit, l.unitQty, l.qty, l.baseCents, l.discountPct,
-          l.promo ? 1 : 0, l.netCents, l.totalCents, l.implantationId, l.implantationName, l.extraPct);
+          l.promo ? 1 : 0, l.netCents, l.totalCents, l.implantationId, l.implantationName, l.extraPct, l.costCents ?? null);
       }
       return q('SELECT * FROM orders WHERE id = ?').get(id);
     });
@@ -384,7 +399,7 @@ function createApp(store) {
   function findOrders(req) {
     const where = [];
     const args = [];
-    if (req.user.role !== 'admin') {
+    if (!isStaff(req.user)) {
       where.push('user_id = ?');
       args.push(req.user.id);
     }
@@ -478,7 +493,18 @@ function createApp(store) {
 
   // ================= Administration (interface PC uniquement) =================
   const adm = express.Router();
-  api.use('/admin', admin, adm);
+  // Chaque partie de l'interface PC demande l'accès correspondant.
+  const AREAS = [
+    [/^\/orders\/\d+\/(invoice|credit-note|reminder)/, 'factures'], [/^\/credit/, 'factures'], [/^\/orders/, 'commandes'],
+    [/^\/(statements|stats|charges)/, 'chiffres'], [/^\/(products|categories|promos|implantations)/, 'articles'],
+    [/^\/clients/, 'clients'], [/^\/users/, 'identifiants'], [/^\/settings/, 'parametres'],
+  ];
+  api.use('/admin', user, (req, res, next) => {
+    if (!isStaff(req.user)) return res.status(403).json({ error: 'Réservé au bureau.' });
+    const area = AREAS.find(([re]) => re.test(req.path));
+    if (area && !can(req.user, area[1])) return res.status(403).json({ error: "Votre compte n'a pas accès à cette partie." });
+    next();
+  }, adm);
 
   adm.patch('/orders/:id', (req, res) => {
     const id = Number(req.params.id);
@@ -489,13 +515,101 @@ function createApp(store) {
       if (!STATUSES.includes(b.status)) throw new HttpError(400, 'Statut invalide.');
       q('UPDATE orders SET status = ? WHERE id = ?').run(b.status, id);
     }
-    if (b.paid !== undefined) q('UPDATE orders SET paid_on = ? WHERE id = ?').run(b.paid ? today() : '', id);
-    if (b.reminder) {
-      if (!o.invoice_number || o.paid_on) throw new HttpError(400, 'Un rappel ne concerne qu\'une facture impayée.');
-      q('UPDATE orders SET reminders = reminders + 1, last_reminder_on = ? WHERE id = ?').run(today(), id);
+    if (b.paid !== undefined) {
+      if (!can(req.user, 'factures')) throw new HttpError(403, "Votre compte n'a pas accès aux paiements.");
+      q('UPDATE orders SET paid_on = ? WHERE id = ?').run(b.paid ? today() : '', id);
     }
     res.json({ order: publicOrder(q('SELECT * FROM orders WHERE id = ?').get(id)) });
   });
+
+  // Retirer un article d'une commande (rupture) : il ne sera pas livré ni facturé, et n'est pas mis en reliquat.
+  // Le délégué le voit dans l'application ; le client est prévenu par e-mail si l'envoi est configuré.
+  adm.post('/orders/:id/lines/:lineId/:action', async (req, res) => {
+    const id = Number(req.params.id);
+    const remove = req.params.action === 'remove';
+    if (!remove && req.params.action !== 'restore') throw new HttpError(404, 'Introuvable.');
+    const reason = str(req.body?.reason, 200) || 'Rupture de stock';
+    const { o, line } = tx(() => {
+      const o = q('SELECT * FROM orders WHERE id = ?').get(id);
+      const line = q('SELECT * FROM order_lines WHERE id = ? AND order_id = ?').get(Number(req.params.lineId), id);
+      if (!o || !line) throw new HttpError(404, 'Ligne introuvable.');
+      if (o.invoice_number) throw new HttpError(400, 'Commande déjà facturée : faites une note de crédit.');
+      if (['livree', 'annulee'].includes(o.status)) throw new HttpError(400, 'Cette commande ne peut plus être modifiée.');
+      q('UPDATE order_lines SET removed = ?, removed_reason = ? WHERE id = ?').run(remove ? 1 : 0, remove ? reason : '', line.id);
+      const total = q('SELECT COALESCE(SUM(total_cents), 0) AS t FROM order_lines WHERE order_id = ? AND removed = 0').get(id).t;
+      q("UPDATE orders SET total_cents = ?, changed_at = datetime('now') WHERE id = ?").run(total, id);
+      return { o: q('SELECT * FROM orders WHERE id = ?').get(id), line };
+    });
+    let notice = null;
+    if (remove && req.body?.notify !== false) {
+      const c = JSON.parse(o.client_snapshot);
+      const s = store.settings();
+      notice = await mail.send({ to: c.email, subject: `Commande ${o.number} : article non livré`,
+        text: `Bonjour,\n\nL'article suivant de votre commande ${o.number} ne pourra pas être livré et a été retiré de la commande :\n\n`
+          + `  ${line.ref} — ${line.name} (${line.qty} × ${UNIT_LABELS[line.unit] || line.unit})\n  Motif : ${reason}\n\n`
+          + `Il ne sera pas facturé. Le reste de la commande est maintenu.\n\n${s.company_name || ''}` });
+    }
+    res.json({ order: publicOrder(o), notice });
+  });
+
+  // Rappel de paiement : compté, daté, et envoyé au client par e-mail avec la lettre en pièce jointe si l'envoi est configuré.
+  const pdfBuffer = (make) => new Promise((resolve, reject) => {
+    const doc = make();
+    const chunks = [];
+    doc.on('data', (c) => chunks.push(c));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+  });
+  const dueInfo = (o) => {
+    const credited = q('SELECT COALESCE(SUM(amount_cents), 0) AS c FROM credit_notes WHERE order_id = ?').get(o.id).c;
+    return { dueCents: Math.round((o.total_cents - credited) * (1 + o.vat_pct / 100)),
+      daysLate: Math.max(0, Math.round((Date.parse(today()) - Date.parse(o.due_on)) / 86400e3)) };
+  };
+  async function remind(id) {
+    const o = q('SELECT * FROM orders WHERE id = ?').get(id);
+    if (!o) throw new HttpError(404, 'Commande introuvable.');
+    if (!o.invoice_number || o.paid_on) throw new HttpError(400, "Un rappel ne concerne qu'une facture impayée.");
+    q('UPDATE orders SET reminders = reminders + 1, last_reminder_on = ? WHERE id = ?').run(today(), id);
+    const fresh = q('SELECT * FROM orders WHERE id = ?').get(id);
+    const snap = JSON.parse(o.client_snapshot);
+    const live = o.client_id ? q('SELECT * FROM clients WHERE id = ?').get(o.client_id) : null;
+    const s = store.settings();
+    const info = dueInfo(fresh);
+    const order = { ...fresh, client: snap };
+    const eur = (c) => (c / 100).toFixed(2).replace('.', ',') + ' €';
+    const sent = await mail.send({
+      to: live?.accounting_email || live?.email || snap.accounting_email || snap.email,
+      subject: `Rappel de paiement n° ${fresh.reminders} — facture ${o.invoice_number}`,
+      text: `Bonjour,\n\nSauf erreur de notre part, la facture ${o.invoice_number} du ${o.invoiced_on.split('-').reverse().join('/')}, `
+        + `d'un montant restant dû de ${eur(info.dueCents)}, était payable pour le ${o.due_on.split('-').reverse().join('/')} et reste impayée.\n\n`
+        + `Nous vous remercions de bien vouloir la régler` + (s.company_iban ? ` sur le compte ${s.company_iban}` : '') + `, avec la communication ${o.invoice_number}.\n`
+        + `Si votre paiement a croisé ce message, veuillez ne pas en tenir compte.\n\n${s.company_name || ''}`,
+      attachments: mail.configured() ? [
+        { filename: `rappel-${o.invoice_number}.pdf`, content: await pdfBuffer(() => reminderPdf(order, s, null, undefined, { ...info, level: fresh.reminders })) },
+        { filename: `${o.invoice_number}.pdf`, content: await pdfBuffer(() => orderPdf(order, orderLines(o.id), s, null, undefined, { kind: 'facture' })) },
+      ] : undefined,
+    });
+    return { order: publicOrder(fresh), emailed: sent.sent, reason: sent.reason || '' };
+  }
+  adm.post('/orders/:id/reminder', async (req, res) => res.json(await remind(Number(req.params.id))));
+  adm.get('/orders/:id/reminder.pdf', (req, res) => {
+    const o = q('SELECT * FROM orders WHERE id = ?').get(Number(req.params.id));
+    if (!o || !o.invoice_number) throw new HttpError(404, 'Facture introuvable.');
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `${req.query.dl ? 'attachment' : 'inline'}; filename="rappel-${o.invoice_number}.pdf"`);
+    reminderPdf({ ...o, client: JSON.parse(o.client_snapshot) }, store.settings(), res, undefined, { ...dueInfo(o), level: Math.max(1, o.reminders) });
+  });
+  // Rappels automatiques : tous les N jours après l'échéance (réglage dans Paramètres), seulement si l'e-mail est configuré.
+  app.locals.runAutoReminders = async () => {
+    const s = store.settings();
+    const every = Math.max(1, Number(s.reminder_days) || 0);
+    if (s.reminder_auto !== '1' || !mail.configured()) return 0;
+    const limit = new Date(Date.now() - every * 86400e3).toISOString().slice(0, 10);
+    const due = q(`SELECT id FROM orders WHERE invoice_number != '' AND paid_on = '' AND status != 'annulee' AND due_on != '' AND due_on < ?
+      AND CASE WHEN last_reminder_on != '' THEN last_reminder_on ELSE due_on END <= ?`).all(today(), limit);
+    for (const r of due) await remind(r.id).catch((e) => console.error('Rappel automatique :', e.message));
+    return due.length;
+  };
 
   // Facturation : numéro attribué à la suite, échéance selon le délai de paiement.
   adm.post('/orders/:id/invoice', (req, res) => {
@@ -568,15 +682,18 @@ function createApp(store) {
     clients.sort((a, b) => a.name.localeCompare(b.name, 'fr'));
     for (const g of clients) g.rows.sort((a, b) => a.date.localeCompare(b.date) || a.number.localeCompare(b.number));
     const sum = (type) => rows.filter((r) => r.type === type).reduce((t, r) => t + r.amountCents, 0);
-    return { delegate: userName, month, clients, invoicesCents: sum('facture'), creditsCents: sum('credit'),
-      totalCents: sum('facture') + sum('credit'), invoiceCount: rows.filter((r) => r.type === 'facture').length };
+    const total = sum('facture') + sum('credit');
+    const commissionPct = q('SELECT commission_pct AS p FROM users WHERE name = ? OR username = ? ORDER BY (name = ?) DESC LIMIT 1').get(userName, userName, userName)?.p || 0;
+    return { delegate: userName, month, clients, invoicesCents: sum('facture'), creditsCents: sum('credit'), totalCents: total,
+      invoiceCount: rows.filter((r) => r.type === 'facture').length, commissionPct, commissionCents: Math.round(total * commissionPct / 100) };
   }
   adm.get('/statements', (req, res) => {
     const month = monthOf(req.query.month);
     const names = q(`SELECT DISTINCT user_name AS n FROM orders WHERE user_name != '' ORDER BY user_name COLLATE NOCASE`).all().map((r) => r.n);
     res.json({ month, delegates: names.map((n) => {
       const s = statement(month, n);
-      return { name: n, clients: s.clients.length, invoiceCount: s.invoiceCount, invoicesCents: s.invoicesCents, creditsCents: s.creditsCents, totalCents: s.totalCents };
+      return { name: n, clients: s.clients.length, invoiceCount: s.invoiceCount, invoicesCents: s.invoicesCents, creditsCents: s.creditsCents, totalCents: s.totalCents,
+        commissionPct: s.commissionPct, commissionCents: s.commissionCents };
     }) });
   });
   adm.get('/statements/pdf', (req, res) => {
@@ -584,6 +701,52 @@ function createApp(store) {
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `${req.query.dl ? 'attachment' : 'inline'}; filename="releve-${s.month}-${encodeURIComponent(s.delegate.replace(/\s+/g, '-'))}.pdf"`);
     statementPdf(s, store.settings(), res);
+  });
+
+  // Statistiques d'une période (mois AAAA-MM ou année AAAA) : chiffre d'affaires facturé, charges et marge.
+  adm.get('/stats', (req, res) => {
+    const period = /^\d{4}(-(0[1-9]|1[0-2]))?$/.test(String(req.query.period)) ? String(req.query.period) : today().slice(0, 7);
+    const like = period + '%';
+    const invoiced = `o.invoice_number != '' AND o.status != 'annulee' AND o.invoiced_on LIKE ?`;
+    const one = (sql, ...args) => Number(Object.values(q(sql).get(...args))[0]) || 0;
+    const invoices = one(`SELECT COALESCE(SUM(o.total_cents), 0) FROM orders o WHERE ${invoiced}`, like);
+    const credits = one(`SELECT COALESCE(SUM(n.amount_cents), 0) FROM credit_notes n WHERE n.created_on LIKE ?`, like);
+    const revenue = invoices - credits;
+    const withCost = can(req.user, 'achats');
+    const cost = one(`SELECT COALESCE(SUM(l.cost_cents * l.qty), 0) FROM order_lines l JOIN orders o ON o.id = l.order_id
+      WHERE ${invoiced} AND l.removed = 0 AND l.cost_cents IS NOT NULL`, like);
+    const noCost = q(`SELECT COUNT(*) AS n, COALESCE(SUM(l.total_cents), 0) AS t FROM order_lines l JOIN orders o ON o.id = l.order_id
+      WHERE ${invoiced} AND l.removed = 0 AND l.cost_cents IS NULL`).get(like);
+    // Par délégué : chiffre net (factures − notes de crédit) et commission.
+    const map = new Map();
+    const slot = (name, pct) => map.get(name) || map.set(name, { name, revenueCents: 0, commissionPct: pct || 0 }).get(name);
+    for (const r of q(`SELECT o.user_name AS name, u.commission_pct AS pct, SUM(o.total_cents) AS t FROM orders o LEFT JOIN users u ON u.id = o.user_id
+      WHERE ${invoiced} GROUP BY o.user_name`).all(like)) slot(r.name, r.pct).revenueCents += r.t;
+    for (const r of q(`SELECT o.user_name AS name, u.commission_pct AS pct, SUM(n.amount_cents) AS t FROM credit_notes n JOIN orders o ON o.id = n.order_id
+      LEFT JOIN users u ON u.id = o.user_id WHERE n.created_on LIKE ? GROUP BY o.user_name`).all(like)) slot(r.name, r.pct).revenueCents -= r.t;
+    const byDelegate = [...map.values()].map((d) => ({ ...d, commissionCents: Math.round(d.revenueCents * d.commissionPct / 100) }))
+      .sort((a, b) => b.revenueCents - a.revenueCents);
+    const commissions = byDelegate.reduce((t, d) => t + d.commissionCents, 0);
+    const byCategory = q(`SELECT COALESCE(c.name, 'Sans catégorie') AS name, SUM(l.total_cents) AS revenueCents FROM order_lines l
+      JOIN orders o ON o.id = l.order_id LEFT JOIN products p ON p.id = l.product_id LEFT JOIN categories c ON c.id = p.category_id
+      WHERE ${invoiced} AND l.removed = 0 GROUP BY 1 ORDER BY 2 DESC`).all(like);
+    const charges = q('SELECT id, month, label, amount_cents AS amountCents FROM charges WHERE month LIKE ? ORDER BY month, id').all(like);
+    const other = charges.reduce((t, c) => t + c.amountCents, 0);
+    res.json({ period, revenueCents: revenue, invoicesCents: invoices, creditsCents: credits, commissionsCents: commissions, chargesCents: other, charges,
+      byDelegate, byCategory, withCost,
+      ...(withCost ? { costCents: cost, marginCents: revenue - cost - commissions - other, linesWithoutCost: noCost.n, revenueWithoutCostCents: noCost.t } : {}) });
+  });
+  adm.post('/charges', (req, res) => {
+    const month = String(req.body?.month || '');
+    const label = str(req.body?.label, 120);
+    const amount = cents(req.body?.amountCents);
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new HttpError(400, 'Mois invalide.');
+    if (!label || !(amount > 0)) throw new HttpError(400, 'Libellé et montant sont obligatoires.');
+    res.status(201).json({ id: q('INSERT INTO charges(month, label, amount_cents) VALUES (?, ?, ?)').run(month, label, amount).lastInsertRowid });
+  });
+  adm.delete('/charges/:id', (req, res) => {
+    q('DELETE FROM charges WHERE id = ?').run(Number(req.params.id));
+    res.json({ ok: true });
   });
 
   // Encours par client : ce qui reste dû, la limite, et les factures en retard.
@@ -598,13 +761,15 @@ function createApp(store) {
     res.json({ clients: clients.filter((c) => c.outstandingCents > 0 || c.onHold || c.limitCents != null) });
   });
 
-  adm.get('/settings', (req, res) => res.json({ settings: store.settings() }));
+  adm.get('/settings', (req, res) => res.json({ settings: store.settings(), mailConfigured: mail.configured() }));
   adm.put('/settings', (req, res) => {
     const b = req.body || {};
     const next = {};
     if (b.franco_cents !== undefined) next.franco_cents = String(cents(b.franco_cents));
     if (b.franco_blocking !== undefined) next.franco_blocking = b.franco_blocking ? '1' : '0';
     if (b.vat_pct !== undefined) next.vat_pct = String(pct(b.vat_pct));
+    if (b.reminder_auto !== undefined) next.reminder_auto = b.reminder_auto ? '1' : '0';
+    if (b.reminder_days !== undefined) next.reminder_days = String(Math.max(1, Math.floor(Number(b.reminder_days)) || 15));
     if (b.payment_days !== undefined) next.payment_days = String(Math.max(0, Math.floor(Number(b.payment_days)) || 0));
     for (const k of ['company_name', 'company_address', 'company_vat', 'company_phone', 'company_email', 'company_iban']) {
       if (b[k] !== undefined) next[k] = str(b[k]);
@@ -638,15 +803,16 @@ function createApp(store) {
   });
 
   // Articles
-  const adminProduct = (id) => {
+  const adminProduct = (id, withCost = false) => {
     const p = q('SELECT * FROM products WHERE id = ?').get(id);
     if (!p) throw new HttpError(404, 'Article introuvable.');
     let specs = [];
     try { specs = JSON.parse(p.specs); } catch {}
     return {
       id: p.id, ref: p.ref, code: p.code, name: p.name, categoryId: p.category_id, description: p.description, specs,
-      imageUrl: p.image_url, active: !!p.active,
-      units: q('SELECT unit, qty, price_cents AS priceCents, ean FROM product_units WHERE product_id = ?').all(id),
+      imageUrl: p.image_url, active: !!p.active, stockOut: !!p.stock_out, stockBackOn: p.stock_back_on,
+      units: q('SELECT unit, qty, price_cents AS priceCents, ean, cost_cents AS costCents FROM product_units WHERE product_id = ?').all(id)
+        .map(({ costCents, ...u }) => (withCost ? { ...u, costCents } : u)),
     };
   };
   // Fichier importé : Excel (.xlsx, envoyé en base64) ou CSV. Colonnes repérées par leur nom.
@@ -682,13 +848,14 @@ function createApp(store) {
       const base = { ref: p.ref, code: p.code, nom: p.name, categorie: p.category || '' };
       const units = q('SELECT * FROM product_units WHERE product_id = ? ORDER BY qty').all(p.id);
       if (!units.length) rows.push({ ...base, unite: 'piece', qte: 1, prix: null, ean: '' });
-      for (const u of units) rows.push({ ...base, unite: u.unit, qte: u.qty, prix: u.price_cents / 100, ean: u.ean });
+      for (const u of units) rows.push({ ...base, unite: u.unit, qte: u.qty, prix: u.price_cents / 100, ean: u.ean, prix_achat: u.cost_cents == null ? null : u.cost_cents / 100 });
     }
     await sendWorkbook(res, 'articles.xlsx', [{ name: 'Articles', rows, columns: [
       { header: 'ref', key: 'ref', width: 20, text: true }, { header: 'code', key: 'code', width: 10, text: true },
       { header: 'nom', key: 'nom', width: 55 }, { header: 'categorie', key: 'categorie', width: 30 },
       { header: 'unite', key: 'unite', width: 10 }, { header: 'qte', key: 'qte', width: 8 },
       { header: 'prix', key: 'prix', width: 12, money: true }, { header: 'ean', key: 'ean', width: 18, text: true },
+      ...(can(req.user, 'achats') ? [{ header: 'prix_achat', key: 'prix_achat', width: 12, money: true }] : []),
     ] }]);
   });
 
@@ -710,7 +877,7 @@ function createApp(store) {
         total_ht: o.total_cents / 100, tva_pct: o.vat_pct,
         total_ttc: Math.round(o.total_cents * (1 + o.vat_pct / 100)) / 100, remarque: o.note,
       });
-      for (const l of orderLines(o.id)) {
+      for (const l of orderLines(o.id).filter((x) => !x.removed)) {
         const code = l.product_id ? q('SELECT code FROM products WHERE id = ?').get(l.product_id)?.code || '' : '';
         lines.push({
           numero: o.number, date, client: c.name, n_client: c.number, ref: l.ref, code, designation: l.name,
@@ -802,9 +969,18 @@ function createApp(store) {
   });
 
   adm.get('/products', (req, res) => res.json({ products: listProducts(req, true) }));
-  adm.get('/products/:id', (req, res) => res.json({ product: adminProduct(Number(req.params.id)) }));
+  // Rupture de stock : pour une durée indéterminée, ou jusqu'à une date de retour.
+  adm.post('/products/:id/stock', (req, res) => {
+    const back = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.backOn)) ? req.body.backOn : '';
+    const r = q('UPDATE products SET stock_out = ?, stock_back_on = ? WHERE id = ?').run(req.body?.out ? 1 : 0, req.body?.out ? back : '', Number(req.params.id));
+    if (!r.changes) throw new HttpError(404, 'Article introuvable.');
+    res.json({ ok: true });
+  });
+  adm.get('/products/:id', (req, res) => res.json({ product: adminProduct(Number(req.params.id), can(req.user, 'achats')) }));
 
-  function writeUnits(productId, units) {
+  // withCost : l'utilisateur peut voir et modifier les prix d'achat ; sinon ceux déjà enregistrés sont conservés.
+  function writeUnits(productId, units, withCost) {
+    const oldCost = new Map(q('SELECT unit, cost_cents FROM product_units WHERE product_id = ?').all(productId).map((u) => [u.unit, u.cost_cents]));
     q('DELETE FROM product_units WHERE product_id = ?').run(productId);
     for (const u of Array.isArray(units) ? units : []) {
       if (!UNITS.includes(u.unit)) continue;
@@ -815,8 +991,9 @@ function createApp(store) {
         ).get(ean, productId);
         if (clash) throw new HttpError(400, `Le code-barres ${ean} est déjà utilisé par l'article ${clash.ref}.`);
       }
-      q('INSERT INTO product_units(product_id, unit, qty, price_cents, ean) VALUES (?, ?, ?, ?, ?)').run(
-        productId, u.unit, u.unit === 'piece' ? 1 : Math.max(1, Math.floor(Number(u.qty)) || 1), cents(u.priceCents), ean
+      const cost = !withCost ? oldCost.get(u.unit) ?? null : u.costCents === null || u.costCents === undefined || u.costCents === '' ? null : cents(u.costCents);
+      q('INSERT INTO product_units(product_id, unit, qty, price_cents, ean, cost_cents) VALUES (?, ?, ?, ?, ?, ?)').run(
+        productId, u.unit, u.unit === 'piece' ? 1 : Math.max(1, Math.floor(Number(u.qty)) || 1), cents(u.priceCents), ean, cost
       );
     }
   }
@@ -839,9 +1016,11 @@ function createApp(store) {
         id = q(`INSERT INTO products(ref, code, name, category_id, description, specs, image_url, active) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
           .run(...vals).lastInsertRowid;
       }
-      writeUnits(id, b.units);
+      writeUnits(id, b.units, can(req.user, 'achats'));
+      const back = /^\d{4}-\d{2}-\d{2}$/.test(String(b.stockBackOn)) ? b.stockBackOn : '';
+      if (b.stockOut !== undefined) q('UPDATE products SET stock_out = ?, stock_back_on = ? WHERE id = ?').run(b.stockOut ? 1 : 0, b.stockOut ? back : '', id);
       store.refreshProductSearch(id);
-      return adminProduct(id);
+      return adminProduct(id, can(req.user, 'achats'));
     });
   }
   adm.post('/products', (req, res) => res.status(201).json({ product: saveProduct(req, null) }));
@@ -918,6 +1097,11 @@ function createApp(store) {
         q(`INSERT INTO product_units(product_id, unit, qty, price_cents, ean) VALUES (?, ?, ?, ?, ?)
            ON CONFLICT(product_id, unit) DO UPDATE SET qty = excluded.qty, price_cents = excluded.price_cents, ean = excluded.ean`)
           .run(p.id, unit, qty, Math.round(price * 100), ean);
+        const costTxt = col(r, 'prix_achat', 'achat');
+        if (costTxt !== '' && can(req.user, 'achats')) {
+          const cost = decimal(costTxt);
+          if (Number.isFinite(cost) && cost >= 0) q('UPDATE product_units SET cost_cents = ? WHERE product_id = ? AND unit = ?').run(Math.round(cost * 100), p.id, unit);
+        }
       });
       for (const id of touched) store.refreshProductSearch(id);
       return { created, updated, noPrice, errors };
@@ -1008,20 +1192,32 @@ function createApp(store) {
     res.json({ ok: true });
   });
 
-  // Utilisateurs
-  adm.get('/users', (req, res) => res.json({ users: q('SELECT * FROM users ORDER BY username').all().map(publicUser) }));
-  const roleOf = (r) => (['admin', 'delegue', 'livreur'].includes(r) ? r : 'delegue');
+  // Utilisateurs. Seul un administrateur crée ou modifie les comptes du bureau et les administrateurs,
+  // règle les permissions et les commissions ; l'accès « identifiants » ne couvre que délégués et livreurs.
+  adm.get('/users', (req, res) => res.json({ users: q('SELECT * FROM users ORDER BY username').all().map(publicUser), permissions: PERMISSIONS }));
+  const roleOf = (r) => (['admin', 'bureau', 'delegue', 'livreur'].includes(r) ? r : 'delegue');
+  const fieldRole = (u) => u === 'delegue' || u === 'livreur';
   const checkPassword = (p) => {
     if (String(p || '').length < 8) throw new HttpError(400, 'Le mot de passe doit contenir au moins 8 caractères.');
     return hashPassword(p);
   };
+  const permsOf = (list) => JSON.stringify((Array.isArray(list) ? list : []).filter((p) => PERMISSIONS[p]));
+  const mayManage = (req, targetRole) => {
+    if (req.user.role !== 'admin' && !fieldRole(targetRole)) {
+      throw new HttpError(403, 'Seul un administrateur gère les comptes du bureau et les administrateurs.');
+    }
+  };
   adm.post('/users', (req, res) => {
     const b = req.body || {};
     const username = str(b.username, 60);
+    const role = roleOf(b.role);
+    mayManage(req, role);
     if (!username) throw new HttpError(400, "Nom d'utilisateur obligatoire.");
     if (q('SELECT 1 AS x FROM users WHERE username = ?').get(username)) throw new HttpError(400, "Ce nom d'utilisateur existe déjà.");
-    const id = q('INSERT INTO users(username, name, password_hash, role) VALUES (?, ?, ?, ?)').run(
-      username, str(b.name, 100), checkPassword(b.password), roleOf(b.role)
+    const admin = req.user.role === 'admin';
+    const id = q('INSERT INTO users(username, name, password_hash, role, permissions, commission_pct) VALUES (?, ?, ?, ?, ?, ?)').run(
+      username, str(b.name, 100), checkPassword(b.password), role, admin && role === 'bureau' ? permsOf(b.permissions) : '[]',
+      admin ? pct(b.commissionPct) : 0
     ).lastInsertRowid;
     res.status(201).json({ id });
   });
@@ -1031,12 +1227,17 @@ function createApp(store) {
     if (!u) throw new HttpError(404, 'Utilisateur introuvable.');
     const b = req.body || {};
     const role = b.role === undefined ? u.role : roleOf(b.role);
+    mayManage(req, u.role);
+    mayManage(req, role);
     const active = b.active === undefined ? u.active : b.active ? 1 : 0;
-    if (id === req.user.id && (role !== 'admin' || !active)) {
-      throw new HttpError(400, 'Vous ne pouvez pas retirer vos propres droits administrateur.');
+    if (id === req.user.id && (role !== u.role || !active)) {
+      throw new HttpError(400, 'Vous ne pouvez pas modifier votre propre rôle ni désactiver votre compte.');
     }
-    q('UPDATE users SET name = ?, role = ?, active = ? WHERE id = ?').run(
-      b.name === undefined ? u.name : str(b.name, 100), role, active, id
+    const admin = req.user.role === 'admin';
+    q('UPDATE users SET name = ?, role = ?, active = ?, permissions = ?, commission_pct = ? WHERE id = ?').run(
+      b.name === undefined ? u.name : str(b.name, 100), role, active,
+      role !== 'bureau' ? '[]' : admin && b.permissions !== undefined ? permsOf(b.permissions) : u.permissions,
+      admin && b.commissionPct !== undefined ? pct(b.commissionPct) : u.commission_pct, id
     );
     if (b.password) {
       q('UPDATE users SET password_hash = ? WHERE id = ?').run(checkPassword(b.password), id);
@@ -1049,9 +1250,11 @@ function createApp(store) {
   adm.delete('/users/:id', (req, res) => {
     const id = Number(req.params.id);
     if (id === req.user.id) throw new HttpError(400, 'Vous ne pouvez pas supprimer votre propre compte.');
+    const u = q('SELECT * FROM users WHERE id = ?').get(id);
+    if (!u) throw new HttpError(404, 'Utilisateur introuvable.');
+    mayManage(req, u.role);
     // Ses commandes et ses clients sont conservés (le nom du délégué reste sur les commandes).
-    const r = q('DELETE FROM users WHERE id = ?').run(id);
-    if (!r.changes) throw new HttpError(404, 'Utilisateur introuvable.');
+    q('DELETE FROM users WHERE id = ?').run(id);
     res.json({ ok: true });
   });
 
@@ -1092,7 +1295,9 @@ if (require.main === module) {
     }
   }
   const port = Number(process.env.PORT) || 3000;
-  createApp(store).listen(port, () => {
+  const app = createApp(store);
+  setInterval(() => app.locals.runAutoReminders().catch((e) => console.error(e)), 3600e3).unref();
+  app.listen(port, () => {
     console.log(`Serveur démarré : http://localhost:${port}  (interface PC : /admin)`);
     if (created) {
       console.log('──────────────────────────────────────────────');

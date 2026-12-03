@@ -96,6 +96,9 @@ module.exports = function createPricing(store) {
     return null;
   }
 
+  // En rupture tant que la case est cochée et, s'il y a une date de retour, jusqu'à cette date.
+  const outOfStock = (p) => !!p.stock_out && (!p.stock_back_on || p.stock_back_on >= today());
+
   function productDetail(productId, client) {
     const p = q(
       `SELECT p.*, c.name AS category FROM products p LEFT JOIN categories c ON c.id = p.category_id
@@ -118,6 +121,8 @@ module.exports = function createPricing(store) {
       specs,
       imageUrl: p.image_url,
       clientDiscountPct: client ? clientDiscount(client, p) : 0,
+      outOfStock: outOfStock(p),
+      stockBackOn: outOfStock(p) ? p.stock_back_on : '',
       units: units.map((u) => ({
         unit: u.unit,
         label: UNIT_LABELS[u.unit] || u.unit,
@@ -222,6 +227,8 @@ module.exports = function createPricing(store) {
         implantationId: m ? m.id : null,
         implantationName: m ? `${m.name} — ${String(m.meters).replace('.', ',')} m` : '',
         hint: m ? null : packHint(unitsOf(product.id), unit, qty),
+        outOfStock: outOfStock(product),
+        costCents: unit.cost_cents,
       };
     });
     const { francoCents, blocking } = francoFor(client);
@@ -234,9 +241,10 @@ module.exports = function createPricing(store) {
       missingCents,
       francoBlocking: blocking,
       credit: cr,
-      canOrder: out.length > 0 && (!blocking || missingCents === 0) && !(cr && cr.blocked),
+      outOfStock: out.filter((l) => l.outOfStock).map((l) => l.ref),
+      canOrder: out.length > 0 && (!blocking || missingCents === 0) && !(cr && cr.blocked) && !out.some((l) => l.outOfStock),
     };
   }
 
-  return { quote, productDetail, activePromos, publicPromo, clientDiscount, credit };
+  return { quote, productDetail, activePromos, publicPromo, clientDiscount, credit, outOfStock };
 };

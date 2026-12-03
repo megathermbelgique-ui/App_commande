@@ -161,6 +161,8 @@ const DEFAULT_SETTINGS = {
   payment_days: '30',
   invoice_seq: '0',
   credit_seq: '0',
+  reminder_auto: '0',
+  reminder_days: '15',
 };
 
 function normalize(s) {
@@ -199,6 +201,21 @@ function open(file) {
   addColumn('orders', 'reminders', 'INTEGER NOT NULL DEFAULT 0');
   addColumn('orders', 'last_reminder_on', "TEXT NOT NULL DEFAULT ''");
   addColumn('orders', 'delivered_at', "TEXT NOT NULL DEFAULT ''");
+  addColumn('orders', 'changed_at', "TEXT NOT NULL DEFAULT ''");             // commande modifiée par le bureau
+  addColumn('users', 'permissions', "TEXT NOT NULL DEFAULT '[]'");           // rôle « bureau » : accès accordés
+  addColumn('users', 'commission_pct', 'REAL NOT NULL DEFAULT 0');
+  addColumn('product_units', 'cost_cents', 'INTEGER');                       // prix d'achat HT du conditionnement
+  addColumn('products', 'stock_out', 'INTEGER NOT NULL DEFAULT 0');          // rupture de stock
+  addColumn('products', 'stock_back_on', "TEXT NOT NULL DEFAULT ''");        // retour prévu (vide = durée indéterminée)
+  addColumn('order_lines', 'cost_cents', 'INTEGER');
+  addColumn('order_lines', 'removed', 'INTEGER NOT NULL DEFAULT 0');         // article retiré de la commande
+  addColumn('order_lines', 'removed_reason', "TEXT NOT NULL DEFAULT ''");
+  db.exec(`CREATE TABLE IF NOT EXISTS charges (
+    id INTEGER PRIMARY KEY,
+    month TEXT NOT NULL,                  -- AAAA-MM
+    label TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL
+  )`);
   db.exec(`CREATE TABLE IF NOT EXISTS credit_notes (
     id INTEGER PRIMARY KEY,
     number TEXT NOT NULL,
@@ -273,4 +290,16 @@ function open(file) {
   return api;
 }
 
-module.exports = { open, normalize, UNITS, UNIT_LABELS, STATUSES, STATUS_LABELS };
+// Accès que l'on peut accorder à un compte « bureau » (l'administrateur les a tous).
+const PERMISSIONS = {
+  commandes: 'Commandes et livraisons',
+  factures: 'Factures, paiements et rappels',
+  chiffres: 'Chiffres des délégués, commissions et statistiques',
+  articles: 'Articles, prix de vente, promos et implantations',
+  achats: "Prix d'achat et marges",
+  clients: 'Clients, remises et limites de crédit',
+  identifiants: 'Identifiants des délégués et livreurs',
+  parametres: 'Paramètres',
+};
+
+module.exports = { open, normalize, UNITS, UNIT_LABELS, STATUSES, STATUS_LABELS, PERMISSIONS };
