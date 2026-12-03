@@ -74,6 +74,17 @@ function ask(text, okLabel = 'Confirmer') {
   });
 }
 
+// Question avec un motif à saisir. Renvoie le texte, ou null si la personne annule.
+function askText(title, help, initial = '') {
+  return new Promise((resolve) => {
+    let out = null;
+    const input = text(initial, { required: true });
+    const dlg = modal(title, [h('p', { class: 'muted' }, help), f('Motif (affiché au délégué et au client)', input)],
+      { saveLabel: 'Confirmer', onSave: async () => { out = input.value.trim(); } });
+    dlg.addEventListener('close', () => resolve(out));
+  });
+}
+
 // Lien de téléchargement (PDF, Excel). Dans la page de démonstration, le fichier est fabriqué sur place.
 const DEMO = window.__DEMO__;
 function fileLink(cls, url, label) {
@@ -91,9 +102,9 @@ function login(message = '') {
     e.preventDefault();
     try {
       const r = await api('/login', { method: 'POST', body: { username: user.value, password: pass.value } });
-      if (r.user.role !== 'admin') {
+      if (!['admin', 'bureau'].includes(r.user.role)) {
         await api('/logout', { method: 'POST' });
-        throw new Error("Cette interface est réservée aux administrateurs.");
+        throw new Error("Cette interface est réservée au bureau.");
       }
       me = r.user;
       shell();
@@ -108,28 +119,36 @@ function login(message = '') {
 }
 
 // ---------- Structure ----------
+// Onglet : [libellé, écran, accès nécessaire]
 const TABS = {
-  commandes: ['Commandes', ordersTab],
-  factures: ['Factures et crédit', invoicesTab],
-  releves: ['Relevés délégués', statementsTab],
-  articles: ['Articles et prix', productsTab],
-  categories: ['Catégories', categoriesTab],
-  clients: ['Clients et remises', clientsTab],
-  promos: ['Promos', promosTab],
-  implantations: ['Implantations', implantationsTab],
-  utilisateurs: ['Identifiants', usersTab],
-  parametres: ['Paramètres', settingsTab],
+  commandes: ['Commandes', ordersTab, 'commandes'],
+  factures: ['Factures et crédit', invoicesTab, 'factures'],
+  releves: ['Relevés délégués', statementsTab, 'chiffres'],
+  stats: ['Statistiques', statsTab, 'chiffres'],
+  articles: ['Articles et prix', productsTab, 'articles'],
+  categories: ['Catégories', categoriesTab, 'articles'],
+  clients: ['Clients et remises', clientsTab, 'clients'],
+  promos: ['Promos', promosTab, 'articles'],
+  implantations: ['Implantations', implantationsTab, 'articles'],
+  utilisateurs: ['Identifiants', usersTab, 'identifiants'],
+  parametres: ['Paramètres', settingsTab, 'parametres'],
 };
+const can = (perm) => !!me && me.permissions.includes(perm);
 let main;
 function shell() {
   main = h('main', {});
-  const nav = h('nav', {}, Object.entries(TABS).map(([key, [label]]) =>
+  // Les écrans passent parfois « rien » (null) pour un bloc absent : on l'ignore au lieu de l'afficher.
+  main.replaceChildren = (...nodes) => Element.prototype.replaceChildren.apply(main, nodes.flat(Infinity).filter((x) => x != null && x !== false));
+  const allowed = Object.entries(TABS).filter(([, t]) => can(t[2]));
+  if (!allowed.some(([key]) => key === tab)) tab = allowed[0]?.[0];
+  const nav = h('nav', {}, allowed.map(([key, [label]]) =>
     h('button', { class: key === tab ? 'on' : '', onclick: () => { tab = key; shell(); } }, label)));
   root.replaceChildren(
     h('header', { class: 'bar' }, h('h1', {}, 'Commandes Bormann'), nav,
       h('div', { class: 'who' }, me.name || me.username,
         h('button', { onclick: async () => { await api('/logout', { method: 'POST' }).catch(() => {}); login(); } }, 'Déconnexion'))),
     main);
+  if (!tab) return main.replaceChildren(h('p', { class: 'muted' }, "Aucun accès n'a encore été accordé à ce compte. Adressez-vous à un administrateur."));
   TABS[tab][1]().catch(oops);
 }
 const reload = () => TABS[tab][1]().catch(oops);
@@ -194,11 +213,36 @@ async function orderModal(id) {
     const key = l.implantationId || 0;
     let g = groups.find((x) => x.key === key);
     if (!g) groups.push((g = { key, name: l.implantationName, extra: l.extraPct, lines: [] }));
+    if (l.removed) l.totalCents = 0;
     g.lines.push(l);
   }
   groups.sort((x, y) => (y.key === 0) - (x.key === 0));
-  const lineRow = (l) => h('tr', {},
-    h('td', {}, l.ref), h('td', {}, l.name), h('td', { class: 'num' }, l.qty),
+  const editable = can('commandes') && !o.invoiceNumber && !['livree', 'annulee'].includes(o.status);
+  const lineAction = (l, action, body) => async () => {
+    if (action === 'remove') {
+      const reason = await askText(`Retirer « ${l.name} » de la commande ?`, "L'article ne sera ni livré ni facturé, et n'est pas mis en reliquat. Le délégué le verra dans l'application.", 'Rupture de stock');
+      if (reason === null) return;
+      body = { reason };
+    }
+    try {
+      const r = await api(`/admin/orders/${o.id}/lines/${l.id}/${action}`, { method: 'POST', body: body || {} });
+      dlg.close();
+      reload();
+      await orderModal(id);
+      if (action === 'remove') {
+        modal('Article retiré', r.notice?.sent ? h('div', { class: 'notice ok' }, 'Le client a été prévenu par e-mail.')
+          : h('div', { class: 'notice' }, h('b', {}, "Le client n'a pas été prévenu par e-mail. "), r.notice?.reason || '', ' Pensez à le prévenir.'));
+      }
+    } catch (e) {
+      oops(e);
+    }
+  };
+  const lineRow = (l) => h('tr', { class: l.removed ? 'removed' : '' },
+    h('td', {}, l.ref), h('td', {}, l.name, l.removed ? h('div', { class: 'error' }, `Retiré : ${l.removedReason || 'non livré'}`) : null,
+      editable ? h('div', {}, l.removed
+        ? h('button', { class: 'btn small', type: 'button', onclick: lineAction(l, 'restore') }, 'Remettre dans la commande')
+        : h('button', { class: 'btn small danger', type: 'button', onclick: lineAction(l, 'remove') }, 'Retirer (rupture)')) : null),
+    h('td', { class: 'num' }, l.qty),
     h('td', {}, l.unitQty > 1 ? `${l.unitLabel} (${l.unitQty} pcs)` : l.unitLabel),
     h('td', { class: 'num' }, eur(l.netCents)),
     h('td', { class: 'num' }, [l.discountPct ? pctText(l.discountPct) + (l.promo ? ' promo' : '') : '', l.extraPct ? `+ ${pctText(l.extraPct)}` : ''].filter(Boolean).join(' ')),
@@ -209,6 +253,7 @@ async function orderModal(id) {
       : groups.length > 1 ? h('tr', { class: 'grouprow' }, h('td', { colspan: 7 }, 'Autres articles')) : null,
     ...g.lines.map(lineRow)]).filter(Boolean);
   let dlg;
+  const gone = lines.filter((l) => l.removed);
   const act = (body, path = `/admin/orders/${o.id}`, method = 'PATCH') => async () => {
     try {
       await api(path, { method, body });
@@ -241,7 +286,8 @@ async function orderModal(id) {
             fileLink('btn small', `/api/admin/orders/${o.id}/invoice.pdf?dl=1`, 'Facture PDF'),
             h('button', { class: 'btn small', type: 'button', onclick: () => creditNoteModal(o, () => { dlg.close(); reload(); orderModal(id).catch(oops); }) }, 'Note de crédit…'),
             o.paidOn ? h('button', { class: 'btn small', type: 'button', onclick: act({ paid: false }) }, 'Annuler le paiement')
-              : [h('button', { class: 'btn small', type: 'button', onclick: act({ reminder: true }) }, 'Noter un rappel'),
+              : [o.reminders ? fileLink('btn small', `/api/admin/orders/${o.id}/reminder.pdf?dl=1`, 'Lettre de rappel (PDF)') : null,
+                 h('button', { class: 'btn small', type: 'button', onclick: () => sendReminder(o, () => { dlg.close(); reload(); orderModal(id).catch(oops); }) }, 'Envoyer un rappel'),
                  h('button', { class: 'btn small primary', type: 'button', onclick: act({ paid: true }) }, 'Marquer payée')])
         : h('div', { class: 'toolbar', style: { margin: 0 } }, h('span', { class: 'muted' }, 'Pas encore facturée.'),
             h('button', { class: 'btn small primary', type: 'button', onclick: act(undefined, `/admin/orders/${o.id}/invoice`, 'POST') }, 'Créer la facture'))),
@@ -260,6 +306,22 @@ async function orderModal(id) {
     fileLink('btn', `/api/admin/orders/export?id=${o.id}`, 'Excel'),
     fileLink('btn primary', `/api/orders/${o.id}/pdf?dl=1`, 'Bon de commande PDF'),
   ] });
+}
+
+// Rappel de paiement : envoyé au client par e-mail si l'envoi est configuré, sinon la lettre est à télécharger.
+async function sendReminder(o, after) {
+  if (!(await ask(`Envoyer un rappel de paiement pour la facture ${o.invoiceNumber} (${o.client.name}) ?`, 'Envoyer le rappel'))) return;
+  try {
+    const r = await api(`/admin/orders/${o.id}/reminder`, { method: 'POST' });
+    after();
+    modal(`Rappel n° ${r.order.reminders} enregistré`, [
+      r.emailed ? h('div', { class: 'notice ok' }, 'Le rappel est parti par e-mail au client, avec la lettre et la facture en pièces jointes.')
+        : h('div', { class: 'notice' }, h('b', {}, "Aucun e-mail n'est parti. "), r.reason, ' Vous pouvez télécharger la lettre et l\'envoyer vous-même.'),
+      h('div', {}, fileLink('btn', `/api/admin/orders/${o.id}/reminder.pdf?dl=1`, 'Télécharger la lettre de rappel (PDF)')),
+    ]);
+  } catch (e) {
+    oops(e);
+  }
 }
 
 function creditNoteModal(o, after) {
@@ -286,16 +348,123 @@ async function statementsTab() {
   const link = (d, dl) => `/api/admin/statements/pdf?month=${month}&name=${encodeURIComponent(d.name)}${dl ? '&dl=1' : ''}`;
   main.replaceChildren(
     h('div', { class: 'toolbar' }, h('h2', {}, 'Relevés mensuels des délégués'), h('label', { class: 'check' }, 'Mois', picker)),
-    table(['Délégué', { num: 'Clients facturés' }, { num: 'Factures' }, { num: 'Factures HT' }, { num: 'Notes de crédit HT' }, { num: 'Total HT' }, 'Relevé'],
+    table(['Délégué', { num: 'Clients facturés' }, { num: 'Factures' }, { num: 'Factures HT' }, { num: 'Notes de crédit HT' }, { num: 'Total HT' }, { num: 'Commission' }, 'Relevé'],
       delegates.map((d) => h('tr', {},
         h('td', {}, h('b', {}, d.name)), h('td', { class: 'num' }, d.clients), h('td', { class: 'num' }, d.invoiceCount),
         h('td', { class: 'num' }, eur(d.invoicesCents)), h('td', { class: 'num' }, d.creditsCents ? eur(d.creditsCents) : '—'),
         h('td', { class: 'num' }, h('b', {}, eur(d.totalCents))),
+        h('td', { class: 'num' }, d.commissionPct ? `${eur(d.commissionCents)} (${pctText(d.commissionPct)})` : '—'),
         h('td', {}, fileLink('btn small primary', link(d, true), 'Télécharger le PDF')))), 'Aucun délégué.'),
     h('p', { class: 'muted', style: { marginTop: '12px' } },
       'Le relevé reprend, pour le mois choisi, les factures et les notes de crédit des commandes prises par le délégué, client par client, ',
       'avec le total de chaque client et le total général. Montants hors TVA. Une facture compte dans le mois de sa date de facture, ',
       'une note de crédit dans le mois où elle est créée.'));
+}
+
+// ---------- Statistiques : chiffre d'affaires, charges, marge ----------
+// Couleurs des parts : ordre fixe, validé pour les daltoniens ; chaque part est aussi nommée et chiffrée dans la légende.
+const SERIES = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17'];
+const NS = 'http://www.w3.org/2000/svg';
+function svg(tag, attrs, ...children) {
+  const el = document.createElementNS(NS, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  el.append(...children);
+  return el;
+}
+// Camembert avec légende chiffrée. parts : [{ label, value }] ; au-delà de 6 parts, les plus petites sont regroupées.
+function pie(title, parts, { note } = {}) {
+  let items = parts.filter((x) => x.value > 0).sort((a, b) => (b.fixed || 0) - (a.fixed || 0) || b.value - a.value);
+  if (items.length > 6) {
+    const rest = items.slice(5);
+    items = [...items.slice(0, 5), { label: `Autres (${rest.length})`, value: rest.reduce((t, x) => t + x.value, 0) }];
+  }
+  const total = items.reduce((t, x) => t + x.value, 0);
+  const box = h('figure', { class: 'pie' }, h('figcaption', {}, title));
+  if (!total) {
+    box.append(h('p', { class: 'muted' }, 'Rien à afficher sur cette période.'));
+    return box;
+  }
+  const R = 90;
+  const tip = h('div', { class: 'pietip', hidden: true });
+  const g = svg('svg', { viewBox: '-100 -100 200 200', role: 'img', 'aria-label': `${title} : ${items.map((x) => `${x.label} ${Math.round((x.value / total) * 100)} %`).join(', ')}` });
+  let angle = -Math.PI / 2;
+  items.forEach((x, i) => {
+    const share = x.value / total;
+    const end = angle + share * 2 * Math.PI;
+    const d = share > 0.9999
+      ? `M0 ${-R}A${R} ${R} 0 1 1 -0.01 ${-R}Z`
+      : `M0 0L${R * Math.cos(angle)} ${R * Math.sin(angle)}A${R} ${R} 0 ${share > 0.5 ? 1 : 0} 1 ${R * Math.cos(end)} ${R * Math.sin(end)}Z`;
+    const slice = svg('path', { d, fill: SERIES[i], stroke: '#fff', 'stroke-width': 2, 'stroke-linejoin': 'round', tabindex: 0 });
+    const show = () => { tip.hidden = false; tip.replaceChildren(h('b', {}, x.label), ` ${eur(x.value)} · ${pctText(Math.round(share * 1000) / 10)}`); };
+    slice.addEventListener('pointerenter', show);
+    slice.addEventListener('focus', show);
+    slice.addEventListener('pointerleave', () => (tip.hidden = true));
+    slice.addEventListener('blur', () => (tip.hidden = true));
+    g.append(slice);
+    angle = end;
+  });
+  box.append(h('div', { class: 'piebody' }, h('div', { class: 'piechart' }, g, tip),
+    h('table', { class: 'pielegend' }, h('tbody', {}, items.map((x, i) => h('tr', {},
+      h('td', {}, h('i', { style: { background: SERIES[i] } })), h('td', {}, x.label),
+      h('td', { class: 'num' }, eur(x.value)), h('td', { class: 'num muted' }, pctText(Math.round((x.value / total) * 1000) / 10)))),
+      h('tr', { class: 'sum' }, h('td', {}), h('td', {}, 'Total'), h('td', { class: 'num' }, eur(total)), h('td', {}))))));
+  if (note) box.append(h('p', { class: 'muted' }, note));
+  return box;
+}
+
+let statsPeriod = new Date().toISOString().slice(0, 7);
+let statsMonth = statsPeriod;
+async function statsTab() {
+  const st = await api('/admin/stats?period=' + statsPeriod);
+  const isYear = st.period.length === 4;
+  const year = st.period.slice(0, 4);
+  const monthPick = h('input', { type: 'month', value: isYear ? statsMonth : st.period, onchange: () => { if (monthPick.value) { statsPeriod = statsMonth = monthPick.value; reload(); } } });
+  const tile = (label, value, sub, cls = '') => h('div', { class: `tile ${cls}` }, h('span', {}, label), h('b', {}, value), sub ? h('small', {}, sub) : null);
+  const share = (c) => (st.revenueCents ? ` · ${pctText(Math.round((c / st.revenueCents) * 1000) / 10)} du CA` : '');
+  const label = text('', { placeholder: 'ex. Loyer, carburant, salaires' });
+  const amount = text('', { inputmode: 'decimal', placeholder: '0,00' });
+  const margin = st.withCost ? st.marginCents : null;
+  main.replaceChildren(
+    h('div', { class: 'toolbar' }, h('h2', {}, 'Statistiques'),
+      h('div', { class: 'subtabs', style: { margin: 0 } },
+        h('button', { class: isYear ? '' : 'on', onclick: () => { statsPeriod = statsMonth; reload(); } }, 'Mois'),
+        h('button', { class: isYear ? 'on' : '', onclick: () => { statsPeriod = year; reload(); } }, `Année ${year}`)),
+      isYear ? null : h('label', { class: 'check' }, 'Mois', monthPick)),
+    h('div', { class: 'tiles' },
+      tile("Chiffre d'affaires facturé (HT)", eur(st.revenueCents), st.creditsCents ? `factures ${eur(st.invoicesCents)} − notes de crédit ${eur(st.creditsCents)}` : 'factures de la période'),
+      st.withCost ? tile("Coût d'achat des marchandises", eur(st.costCents), share(st.costCents).slice(3)) : null,
+      tile('Commissions des délégués', eur(st.commissionsCents), share(st.commissionsCents).slice(3)),
+      tile('Autres charges', eur(st.chargesCents), share(st.chargesCents).slice(3)),
+      st.withCost ? tile('Marge nette', eur(margin), share(margin).slice(3), margin < 0 ? 'neg' : 'pos') : null),
+    st.withCost && st.linesWithoutCost ? h('div', { class: 'notice' }, h('b', {}, `${st.linesWithoutCost} ligne(s) facturée(s) sans prix d'achat `),
+      `(${eur(st.revenueWithoutCostCents)} de chiffre) : leur coût est compté à zéro, la marge est donc surestimée. Complétez les prix d'achat dans « Articles et prix ».`) : null,
+    h('div', { class: 'pies' },
+      st.withCost
+        ? pie("Où part le chiffre d'affaires", [
+            { label: "Coût d'achat", value: st.costCents, fixed: 5 }, { label: 'Commissions', value: st.commissionsCents, fixed: 4 },
+            { label: 'Autres charges', value: st.chargesCents, fixed: 3 }, { label: 'Marge nette', value: Math.max(0, margin), fixed: 2 }],
+            { note: margin < 0 ? `Les charges dépassent le chiffre d'affaires de ${eur(-margin)} : la marge, négative, n'apparaît pas dans le camembert.` : '' })
+        : pie('Charges', [{ label: 'Commissions', value: st.commissionsCents }, { label: 'Autres charges', value: st.chargesCents }]),
+      pie('Détail des charges', [
+        ...(st.withCost ? [{ label: "Coût d'achat", value: st.costCents }] : []), { label: 'Commissions', value: st.commissionsCents },
+        ...Object.entries(st.charges.reduce((m, c) => ({ ...m, [c.label]: (m[c.label] || 0) + c.amountCents }), {})).map(([k, v]) => ({ label: k, value: v }))]),
+      pie("Chiffre d'affaires par délégué", st.byDelegate.map((d) => ({ label: d.name, value: d.revenueCents }))),
+      pie("Chiffre d'affaires par catégorie", st.byCategory.map((c) => ({ label: c.name, value: c.revenueCents })),
+        { note: 'Avant notes de crédit.' })),
+    h('div', { class: 'toolbar', style: { marginTop: '26px' } }, h('h2', {}, 'Commissions par délégué')),
+    table(['Délégué', { num: 'Chiffre facturé HT' }, { num: 'Taux' }, { num: 'Commission' }], st.byDelegate.map((d) => h('tr', {},
+      h('td', {}, h('b', {}, d.name)), h('td', { class: 'num' }, eur(d.revenueCents)), h('td', { class: 'num' }, d.commissionPct ? pctText(d.commissionPct) : '—'),
+      h('td', { class: 'num' }, eur(d.commissionCents)))), 'Aucune facture sur cette période.'),
+    h('div', { class: 'toolbar', style: { marginTop: '26px' } }, h('h2', {}, 'Autres charges'),
+      isYear ? h('span', { class: 'muted' }, 'Passez en vue « Mois » pour ajouter une charge.') : [label, amount,
+        h('button', { class: 'btn primary', onclick: () => api('/admin/charges', { method: 'POST', body: { month: st.period, label: label.value, amountCents: euroOut(amount.value) || 0 } }).then(reload, oops) }, 'Ajouter la charge')]),
+    table([...(isYear ? ['Mois'] : []), 'Charge', { num: 'Montant' }, ''], st.charges.map((c) => h('tr', {},
+      isYear ? h('td', {}, frDay(c.month)) : null, h('td', {}, c.label), h('td', { class: 'num' }, eur(c.amountCents)),
+      h('td', { class: 'num' }, h('button', { class: 'btn small danger', onclick: async () => (await ask(`Supprimer la charge « ${c.label} » ?`, 'Supprimer')) && api(`/admin/charges/${c.id}`, { method: 'DELETE' }).then(reload, oops) }, 'Supprimer')))),
+      'Aucune autre charge saisie.'),
+    h('p', { class: 'muted', style: { marginTop: '12px' } },
+      "Le chiffre d'affaires est celui des factures datées de la période, moins les notes de crédit. Le coût d'achat est celui enregistré sur l'article au moment de la commande. ",
+      'La commission de chaque délégué est son taux appliqué à son chiffre facturé net. Montants hors TVA.'));
 }
 
 // ---------- Factures et crédit ----------
@@ -318,7 +487,7 @@ async function invoicesTab() {
         h('td', {}, o.reminders ? `${o.reminders} · ${frDay(o.lastReminderOn)}` : '—'),
         h('td', { class: 'num', onclick: (e) => e.stopPropagation() },
           fileLink('btn small', `/api/admin/orders/${o.id}/invoice.pdf?dl=1`, 'PDF'), ' ',
-          o.paidOn ? null : [h('button', { class: 'btn small', onclick: patch(o, { reminder: true }) }, 'Noter un rappel'), ' ',
+          o.paidOn ? null : [h('button', { class: 'btn small', onclick: () => sendReminder(o, reload) }, 'Envoyer un rappel'), ' ',
             h('button', { class: 'btn small primary', onclick: patch(o, { paid: true }) }, 'Payée')]))), 'Aucune facture.'),
     toBill.length ? h('p', { class: 'muted', style: { margin: '12px 0 0' } },
       `${toBill.length} commande${toBill.length > 1 ? 's' : ''} pas encore facturée${toBill.length > 1 ? 's' : ''} : ouvrez la commande et choisissez « Créer la facture ».`) : null,
@@ -359,7 +528,7 @@ async function productsTab() {
       h('tr', { class: 'click' + (p.active ? '' : ' off'), onclick: () => productModal(p.id, categories).catch(oops) },
         h('td', {}, h('b', {}, p.ref)), h('td', {}, p.code), h('td', {}, p.name), h('td', {}, p.category || '—'),
         h('td', { class: 'num' }, p.priceCents != null ? eur(p.priceCents) : h('span', { class: 'chip' }, 'Sans prix')),
-        h('td', {}, p.active ? 'Actif' : 'Désactivé'))), 'Aucun article.'),
+        h('td', {}, p.outOfStock ? h('span', { class: 'chip st-annulee' }, p.stockBackOn ? `Rupture jusqu'au ${frDay(p.stockBackOn)}` : 'Rupture') : p.active ? 'Actif' : 'Désactivé'))), 'Aucun article.'),
     products.length >= 300 ? h('p', { class: 'muted' }, 'Affichage limité à 300 articles : affinez la recherche.') : null);
 }
 
@@ -425,7 +594,8 @@ async function productModal(id, categories) {
     const qty = h('input', { type: 'number', min: 1, value: u ? u.qty : unit === 'piece' ? 1 : '', disabled: unit === 'piece' });
     const price = text(u ? euroIn(u.priceCents) : '', { inputmode: 'decimal', placeholder: '0,00' });
     const ean = text(u?.ean, { placeholder: 'Code-barres' });
-    return { unit, label, on, qty, price, ean, save: h('span', { class: 'unitsave' }) };
+    const cost = text(u?.costCents != null ? euroIn(u.costCents) : '', { inputmode: 'decimal', placeholder: '0,00' });
+    return { unit, label, on, qty, price, ean, cost, save: h('span', { class: 'unitsave' }), margin: h('span', { class: 'unitsave' }) };
   });
   // Écart de prix par pièce entre un conditionnement et la pièce : « -5 % » si le pourcentage tombe rond, sinon en euros.
   const drawSaves = () => {
@@ -442,8 +612,20 @@ async function productModal(id, categories) {
       r.save.textContent = Math.abs(pct - Math.round(pct)) < 0.05 ? `-${Math.round(pct)} %` : `-${eur(diff)} par pièce`;
     }
   };
-  for (const r of rows) for (const el of [r.on, r.qty, r.price]) el.addEventListener('input', drawSaves);
+  // Marge du conditionnement, d'après le prix d'achat (visible avec l'accès « achats »).
+  const drawMargins = () => {
+    for (const r of rows) {
+      const sell = euroOut(r.price.value);
+      const buy = r.cost.value.trim() === '' ? null : euroOut(r.cost.value);
+      r.margin.textContent = r.on.checked && sell && buy != null ? `${eur(sell - buy)} · ${pctText(Math.round((1 - buy / sell) * 1000) / 10)}` : '';
+      r.margin.style.color = sell && buy != null && buy > sell ? 'var(--err)' : '';
+    }
+  };
+  for (const r of rows) for (const el of [r.on, r.qty, r.price, r.cost]) el.addEventListener('input', () => { drawSaves(); drawMargins(); });
   drawSaves();
+  drawMargins();
+  const stockOut = check('En rupture de stock (ne peut plus être commandé)', p.stockOut);
+  const stockBack = h('input', { type: 'date', value: p.stockBackOn || '' });
   const barcodes = h('div', { class: 'barcodes' });
   const drawBarcodes = () => barcodes.replaceChildren(...rows.filter((r) => r.on.checked).map((r) => {
     const svg = ean13Svg(r.ean.value.trim());
@@ -457,21 +639,26 @@ async function productModal(id, categories) {
     f('Fiche technique — une caractéristique par ligne, « Nom: valeur » (une ligne sans « : » devient un sous-titre)', specs),
     h('fieldset', {}, h('legend', {}, 'Conditionnements et prix HT'),
       h('table', { class: 'units' },
-        h('thead', {}, h('tr', {}, ['', 'Conditionnement', 'Nombre de pièces', 'Prix HT du conditionnement (€)', 'Avantage', 'Code-barres (EAN)'].map((x) => h('th', {}, x)))),
+        h('thead', {}, h('tr', {}, ['', 'Conditionnement', 'Nombre de pièces', 'Prix de vente HT (€)', 'Avantage', ...(can('achats') ? ["Prix d'achat HT (€)", 'Marge'] : []), 'Code-barres (EAN)'].map((x) => h('th', {}, x)))),
         h('tbody', {}, rows.map((r) => h('tr', {}, h('td', {}, r.on), h('td', {}, r.label), h('td', {}, r.qty), h('td', {}, r.price), h('td', {}, r.save),
+          can('achats') ? [h('td', {}, r.cost), h('td', {}, r.margin)] : null,
           h('td', {}, r.ean))))),
       h('div', {}, h('button', { class: 'btn small', type: 'button', onclick: drawBarcodes }, 'Afficher les codes-barres')),
       barcodes,
       h('p', { class: 'muted' }, 'Les codes-barres EAN-13 valides s\'affichent ici : vous pouvez les scanner à l\'écran avec l\'application pour tester.')),
+    h('fieldset', {}, h('legend', {}, 'Stock'), stockOut.el,
+      h('div', { class: 'grid3' }, f('Retour prévu le (vide = durée indéterminée)', stockBack)),
+      h('p', { class: 'muted' }, "En rupture, l'article reste visible dans l'application avec la mention « Rupture de stock », mais ne peut plus être ajouté au panier. À la date de retour, il redevient commandable tout seul.")),
     active.el,
   ], { onSave: async () => {
     const units = rows.filter((r) => r.on.checked).map((r) => {
       const priceCents = euroOut(r.price.value);
       if (priceCents == null || r.price.value.trim() === '') throw new Error(`Prix invalide pour « ${r.label} ».`);
-      return { unit: r.unit, qty: Number(r.qty.value) || 1, priceCents, ean: r.ean.value.trim() };
+      return { unit: r.unit, qty: Number(r.qty.value) || 1, priceCents, ean: r.ean.value.trim(),
+        ...(can('achats') ? { costCents: r.cost.value.trim() === '' ? null : euroOut(r.cost.value) } : {}) };
     });
     const body = { ref: ref.value, code: code.value, name: name.value, categoryId: cat.value || null, description: desc.value, imageUrl: image.value,
-      active: active.input.checked, units,
+      active: active.input.checked, units, stockOut: stockOut.input.checked, stockBackOn: stockBack.value,
       specs: specs.value.split('\n').map((l) => l.split(/:(.*)/s).slice(0, 2).map((x) => (x || '').trim())).filter((s) => s[0]).map((s) => [s[0], s[1] || '']) };
     await api(id ? `/admin/products/${id}` : '/admin/products', { method: id ? 'PUT' : 'POST', body });
     reload();
@@ -688,29 +875,46 @@ async function implantationModal(id) {
 }
 
 // ---------- Utilisateurs ----------
+const ROLE_NAMES = { admin: 'Administrateur', bureau: 'Bureau', livreur: 'Livreur', delegue: 'Délégué' };
+let PERMISSION_NAMES = {};
 async function usersTab() {
-  const { users } = await api('/admin/users');
+  const { users, permissions } = await api('/admin/users');
+  PERMISSION_NAMES = permissions;
   main.replaceChildren(
     h('div', { class: 'toolbar' }, h('h2', {}, 'Identifiants'), h('button', { class: 'btn primary', onclick: () => userModal(null) }, 'Nouvel identifiant')),
-    table(["Nom d'utilisateur", 'Nom', 'Rôle', 'État'], users.map((u) =>
+    table(["Nom d'utilisateur", 'Nom', 'Rôle', 'Accès', { num: 'Commission' }, 'État'], users.map((u) =>
       h('tr', { class: 'click' + (u.active ? '' : ' off'), onclick: () => userModal(u) },
-        h('td', {}, h('b', {}, u.username)), h('td', {}, u.name), h('td', {}, { admin: 'Administrateur', livreur: 'Livreur' }[u.role] || 'Délégué'),
+        h('td', {}, h('b', {}, u.username)), h('td', {}, u.name), h('td', {}, ROLE_NAMES[u.role] || u.role),
+        h('td', { class: 'muted' }, u.role === 'admin' ? 'Tous' : u.role === 'bureau' ? (u.permissions.map((k) => permissions[k].split(',')[0]).join(' · ') || 'Aucun') : 'Application'),
+        h('td', { class: 'num' }, u.commissionPct ? pctText(u.commissionPct) : '—'),
         h('td', {}, u.active ? 'Actif' : 'Désactivé')))),
     h('p', { class: 'muted', style: { marginTop: '12px' } },
-      'Les délégués utilisent l\'application mobile. Seuls les administrateurs accèdent à cette interface et peuvent modifier les prix et les remises.'));
+      "Délégués et livreurs utilisent l'application. Un compte « Bureau » accède à cette interface, uniquement aux parties cochées dans sa fiche. ",
+      "L'administrateur a tous les accès ; lui seul crée les comptes du bureau, règle leurs accès et les commissions."));
 }
 function userModal(u) {
+  const admin = me.role === 'admin';
   const username = text(u?.username, { required: true, disabled: !!u });
   const name = text(u?.name);
-  const role = select([['delegue', 'Délégué (prise de commandes)'], ['livreur', 'Livreur (tournée et signatures)'], ['admin', 'Administrateur (interface PC + application)']], u?.role || 'delegue');
+  const roles = [['delegue', 'Délégué (prise de commandes)'], ['livreur', 'Livreur (tournée et signatures)'],
+    ...(admin ? [['bureau', 'Bureau (interface PC, accès choisis)'], ['admin', 'Administrateur (tous les accès)']] : [])];
+  const role = select(roles, u?.role || 'delegue', { onchange: () => draw() });
   const pass = h('input', { type: 'password', autocomplete: 'new-password', required: !u, minlength: 8, placeholder: u ? 'Laisser vide pour ne pas changer' : '8 caractères minimum' });
   const active = check('Compte actif', u ? u.active : true);
+  const commission = text(u?.commissionPct ? String(u.commissionPct).replace('.', ',') : '', { inputmode: 'decimal', placeholder: '0' });
+  const perms = Object.entries(PERMISSION_NAMES).map(([key, label]) => ({ key, ...check(label, u?.role === 'bureau' && u.permissions.includes(key)) }));
+  const permBox = h('fieldset', {}, h('legend', {}, 'Accès accordés dans l\'interface PC'), perms.map((x) => x.el));
+  const commBox = f('Commission sur le chiffre facturé (%)', commission);
+  const draw = () => { permBox.hidden = role.value !== 'bureau'; commBox.hidden = !admin || role.value !== 'delegue'; };
+  draw();
   modal(u ? `Identifiant ${u.username}` : 'Nouvel identifiant', [
     h('div', { class: 'grid2' }, f("Nom d'utilisateur *", username), f('Nom complet', name)),
     h('div', { class: 'grid2' }, f('Rôle', role), f(u ? 'Nouveau mot de passe' : 'Mot de passe *', pass)),
+    permBox, commBox,
     u ? active.el : null,
   ], { onSave: async () => {
-    const body = { username: username.value, name: name.value, role: role.value, active: active.input.checked };
+    const body = { username: username.value, name: name.value, role: role.value, active: active.input.checked,
+      permissions: perms.filter((x) => x.input.checked).map((x) => x.key), commissionPct: role.value === 'delegue' ? num(commission.value) : 0 };
     if (pass.value) body.password = pass.value;
     await api(u ? `/admin/users/${u.id}` : '/admin/users', { method: u ? 'PUT' : 'POST', body });
     reload();
@@ -729,7 +933,9 @@ function userModal(u) {
 
 // ---------- Paramètres ----------
 async function settingsTab() {
-  const { settings: s } = await api('/admin/settings');
+  const { settings: s, mailConfigured } = await api('/admin/settings');
+  const remAuto = check('Envoyer les rappels automatiquement par e-mail', s.reminder_auto === '1');
+  const remDays = h('input', { type: 'number', min: 1, value: s.reminder_days ?? 15 });
   const franco = text(euroIn(Number(s.franco_cents)), { inputmode: 'decimal' });
   const blocking = check('Empêcher l\'envoi d\'une commande tant que le franco n\'est pas atteint', s.franco_blocking === '1');
   const vat = text(String(s.vat_pct).replace('.', ','), { inputmode: 'decimal' });
@@ -743,7 +949,7 @@ async function settingsTab() {
       e.preventDefault();
       try {
         await api('/admin/settings', { method: 'PUT', body: { franco_cents: euroOut(franco.value) ?? 0, franco_blocking: blocking.input.checked,
-          vat_pct: num(vat.value), payment_days: Number(days.value), ...Object.fromEntries(Object.entries(company).map(([k, el]) => [k, el.value])) } });
+          vat_pct: num(vat.value), payment_days: Number(days.value), reminder_auto: remAuto.input.checked, reminder_days: Number(remDays.value), ...Object.fromEntries(Object.entries(company).map(([k, el]) => [k, el.value])) } });
         status.textContent = 'Enregistré.';
       } catch (err) {
         oops(err);
@@ -751,6 +957,15 @@ async function settingsTab() {
     } },
       h('fieldset', {}, h('legend', {}, 'Commandes'),
         h('div', { class: 'grid3' }, f('Franco général (€ HT)', franco), f('Taux de TVA (%)', vat), f('Délai de paiement des factures (jours)', days)), blocking.el),
+      h('fieldset', {}, h('legend', {}, 'Rappels de paiement'),
+        remAuto.el,
+        h('div', { class: 'grid3' }, f('Délai entre deux rappels (jours)', remDays)),
+        h('p', { class: 'muted' }, "Automatique : un premier rappel part ce nombre de jours après l'échéance de la facture, puis un autre à chaque fois que ce délai s'écoule, ",
+          "jusqu'au paiement. Le bouton « Envoyer un rappel » reste disponible à tout moment."),
+        mailConfigured ? h('div', { class: 'notice ok' }, "L'envoi d'e-mails est configuré sur le serveur.")
+          : h('div', { class: 'notice' }, h('b', {}, "L'envoi d'e-mails n'est pas configuré sur le serveur : "),
+            "aucun rappel automatique ne part. Le bouton manuel enregistre le rappel et fournit la lettre PDF à envoyer vous-même. ",
+            'La configuration (compte e-mail d\'envoi) se fait à l\'installation du serveur.')),
       h('fieldset', {}, h('legend', {}, 'Votre société (en-tête des bons de commande PDF)'),
         f('Nom', company.company_name), f('Adresse', company.company_address),
         h('div', { class: 'grid3' }, f('N° de TVA', company.company_vat), f('Téléphone', company.company_phone), f('E-mail', company.company_email)),
@@ -762,11 +977,11 @@ async function settingsTab() {
 (async () => {
   try {
     const { user } = await api('/me');
-    if (user?.role === 'admin') {
+    if (['admin', 'bureau'].includes(user?.role)) {
       me = user;
       return shell();
     }
-    login(user ? 'Cette interface est réservée aux administrateurs.' : '');
+    login(user ? 'Cette interface est réservée au bureau.' : '');
   } catch (e) {
     login(e.message);
   }

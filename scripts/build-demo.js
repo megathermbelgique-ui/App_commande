@@ -17,9 +17,12 @@ const store = open(':memory:');
 require('../server/catalog')(store);
 require('../server/seed')(store);
 const { q } = store;
+// Démonstration : prix d'achat fictifs sur les articles de démonstration, et un article en rupture.
+q('UPDATE product_units SET cost_cents = CAST(ROUND(price_cents * 0.62) AS INTEGER)').run();
+q("UPDATE products SET stock_out = 1 WHERE ref = 'DEMO-012'").run();
 const products = q('SELECT * FROM products WHERE active = 1 ORDER BY id').all().map((p) => ({
   id: p.id, ref: p.ref, code: p.code, name: p.name, categoryId: p.category_id, description: p.description,
-  specs: JSON.parse(p.specs), imageUrl: p.image_url,
+  specs: JSON.parse(p.specs), imageUrl: p.image_url, stockOut: !!p.stock_out, stockBackOn: p.stock_back_on,
   units: q('SELECT unit, qty, price_cents AS priceCents, ean FROM product_units WHERE product_id = ? ORDER BY qty').all(p.id),
 }));
 const clients = q('SELECT * FROM clients ORDER BY id').all().map((c) => {
@@ -87,8 +90,8 @@ const pricing = require('../server/pricing')(store);
 const { deliveryProvince } = require('../server/provinces');
 const users = [
   { id: 1, username: 'admin', name: 'Administrateur', role: 'admin', active: true },
-  { id: 2, username: 'jean', name: 'Jean Dupont', role: 'delegue', active: true },
-  { id: 3, username: 'lea', name: 'Léa Martin', role: 'delegue', active: true },
+  { id: 2, username: 'jean', name: 'Jean Dupont', role: 'delegue', active: true, commissionPct: 4, permissions: [] },
+  { id: 3, username: 'lea', name: 'Léa Martin', role: 'delegue', active: true, commissionPct: 5, permissions: [] },
 ];
 const firstDemo = priced[0].id;
 const sample = [
@@ -107,7 +110,8 @@ const orders = sample.map(([clientId, userId, status, daysAgo, items, note], i) 
     id, number: `CMD-${when.getFullYear()}-${String(id).padStart(5, '0')}`, status,
     statusLabel: { recue: 'Reçue', preparation: 'En préparation', expediee: 'Expédiée', livree: 'Livrée' }[status],
     note, totalCents: quote.totalCents, vatPct: 21, createdAt: when.toISOString().slice(0, 19).replace('T', ' '),
-    clientId, userName: users.find((u) => u.id === userId).name, client: clients.find((x) => x.id === clientId), lines: quote.lines,
+    clientId, userName: users.find((u) => u.id === userId).name, client: clients.find((x) => x.id === clientId),
+    lines: quote.lines.map((l, k) => ({ ...l, id: id * 100 + k, removed: false, removedReason: '' })),
     province: deliveryProvince(c), invoiceNumber: '', invoicedOn: '', dueOn: '', paidOn: '', reminders: 0, lastReminderOn: '', deliveredAt: '', proof: null,
   };
 });
@@ -128,11 +132,15 @@ Object.assign(orders[3], { invoicedOn: first, dueOn: due(first), paidOn: first,
 users.push({ id: 4, username: 'luc', name: 'Luc Livreur', role: 'livreur', active: true });
 // La démonstration mobile reçoit les commandes à livrer, pour l'écran du livreur.
 const mobile = JSON.parse(fs.readFileSync(path.join(OUT, 'data.json'), 'utf8'));
-mobile.deliveries = orders.filter((o) => ['preparation', 'expediee'].includes(o.status));
+mobile.deliveries = orders.filter((o) => ['preparation', 'expediee'].includes(o.status))
+  .map((o) => ({ ...o, lines: o.lines.map(({ costCents, ...l }) => l) }));
 fs.writeFileSync(path.join(OUT, 'data.json'), JSON.stringify(mobile));
 fs.writeFileSync(path.join(ADM, 'data.json'), JSON.stringify({
   categories: q('SELECT id, name, sort FROM categories ORDER BY sort, name').all(),
-  products: products.map((p) => ({ ...p, active: true })),
+  products: products.map((p) => ({ ...p, active: true,
+    units: p.units.map((u) => ({ ...u, costCents: q('SELECT cost_cents AS c FROM product_units WHERE product_id = ? AND unit = ?').get(p.id, u.unit).c })) })),
+  permissions: require('../server/db').PERMISSIONS,
+  charges: [{ id: 1, month: first.slice(0, 7), label: 'Loyer', amountCents: 45000 }, { id: 2, month: first.slice(0, 7), label: 'Carburant', amountCents: 18000 }],
   clients: clients.map((c, i) => ({ ...c, delegateId: i < 2 ? 2 : null, discounts: [] })),
   promos, users, orders, implantations, settings: { ...store.settings(), invoice_seq: '4', credit_seq: '1' },
 }));
@@ -144,7 +152,7 @@ const admJs = [
   strip(read('public/shared/ean.js')),
   strip(read('server/provinces.js').replace(/^'use strict';$/m, '').replace(/^module\.exports.*$/m, '')),
   read('demo/demo-admin-api.js'),
-  `const { orderPdf, statementPdf } = (() => { const STATUS_LABELS = D_STATUS;\n${pdfSrc}\nreturn { orderPdf, statementPdf }; })();`,
+  `const { orderPdf, statementPdf, reminderPdf } = (() => { const STATUS_LABELS = D_STATUS;\n${pdfSrc}\nreturn { orderPdf, statementPdf, reminderPdf }; })();`,
   strip(read('public/admin/admin.js')),
 ].join('\n');
 const admCss = read('public/admin/admin.css') + `

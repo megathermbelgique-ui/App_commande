@@ -188,6 +188,14 @@ function route() {
   if (!state.user) return showLogin();
   let path = currentPath();
   // Un livreur n'a accès qu'à sa tournée et à son compte.
+  if (state.user.role === 'bureau') {
+    $top.hidden = true;
+    $view.className = '';
+    $view.replaceChildren(h('div', { class: 'pad' }, h('div', { class: 'card center' }, h('h2', {}, 'Compte du bureau'),
+      h('p', { class: 'muted' }, "Ce compte sert à l'interface PC (adresse du serveur suivie de /admin). L'application est réservée aux délégués et aux livreurs.")),
+      h('button', { class: 'btn', onclick: async () => { await api('/logout', { method: 'POST' }).catch(() => {}); showLogin(); } }, 'Se déconnecter')));
+    return;
+  }
   if (state.user.role === 'livreur' && !/^\/(livraisons?|compte)/.test(path)) path = '/livraisons';
   $view.className = '';
   $view.scrollTop = 0;
@@ -385,6 +393,7 @@ async function addProduct(productId) {
   }
   try {
     const { product } = await api(`/products/${productId}?client=${state.client.id}`);
+    if (product.outOfStock) return toast(stockText(product), 'err');
     openAddSheet(product, 'piece');
   } catch (e) {
     fail(e);
@@ -411,6 +420,12 @@ function scanView() {
     scanner?.pause();
     try {
       const { product, unit } = await api(`/scan/${encodeURIComponent(code)}?client=${state.client.id}`);
+      if (product.outOfStock) {
+        toast(`${product.name} : ${stockText(product).toLowerCase()}`, 'err');
+        busy = false;
+        scanner?.resume();
+        return;
+      }
       openAddSheet(product, unit || 'piece', () => { busy = false; scanner?.resume(); });
     } catch (e) {
       if (e.status === 401) return fail(e);
@@ -509,7 +524,8 @@ function cartView() {
         onchange: () => change(l, Math.max(1, Math.floor(Number(input.value)) || 1)) });
       return h('div', { class: 'cartitem' },
         h('div', { class: 'cartline' },
-          h('div', { class: 'grow', onclick: () => go(`/produit/${l.productId}`) }, lineText(l)),
+          h('div', { class: 'grow', onclick: () => go(`/produit/${l.productId}`) }, lineText(l),
+            l.outOfStock ? h('small', { class: 'stockout' }, 'Rupture de stock : à retirer du panier') : null),
           h('div', { class: 'cartline-right' },
             h('b', {}, eur(l.totalCents)),
             h('div', { class: 'stepper small' },
@@ -525,6 +541,8 @@ function cartView() {
     const send = h('button', { class: 'btn primary big', disabled: !quote.canOrder, onclick: submit }, icon('check', 22), 'Envoyer la commande');
     body.replaceChildren(...[
       cr?.blocked ? h('div', { class: 'card blocked', role: 'alert' }, h('h3', {}, 'Commande impossible pour ce client'), h('p', {}, cr.reason)) : null,
+      quote.outOfStock?.length ? h('div', { class: 'card blocked', role: 'alert' }, h('h3', {}, 'Article en rupture de stock'),
+        h('p', {}, `Retirez du panier : ${quote.outOfStock.join(', ')}. La commande ne peut pas partir avec un article en rupture.`)) : null,
       loose.length ? h('div', { class: 'cartlines' }, loose.map(row)) : null,
       // Chaque implantation forme un bloc : on touche son titre pour voir ses articles.
       ...plans.map((g) => h('details', { class: 'plan', open: openPlans.has(g.id), ontoggle: (e) => (e.target.open ? openPlans.add(g.id) : openPlans.delete(g.id)) },
@@ -579,7 +597,8 @@ const openPlans = new Set();
 
 // Lignes d'une commande passée : articles libres, puis une section repliable par implantation.
 function orderBlocks(lines) {
-  const { loose, plans } = groupLines(lines);
+  const gone = lines.filter((l) => l.removed);
+  const { loose, plans } = groupLines(lines.filter((l) => !l.removed));
   const row = (l) => h('div', { class: 'cartline' }, h('div', { class: 'grow' }, lineText(l, true)), h('b', {}, eur(l.totalCents)));
   return [
     loose.length ? h('div', { class: 'cartlines' }, loose.map(row)) : null,
@@ -589,6 +608,10 @@ function orderBlocks(lines) {
           h('small', {}, `${g.lines.length} référence${g.lines.length > 1 ? 's' : ''}`, g.extraPct ? h('em', {}, ` · remise implantation -${pctText(g.extraPct)}`) : null)),
         h('b', {}, eur(g.totalCents)), icon('chevron', 18)),
       h('div', { class: 'cartlines' }, g.lines.map(row)))),
+    // Articles retirés par le bureau : ni livrés, ni facturés
+    gone.length ? h('div', { class: 'card blocked' },
+      h('h3', {}, `${gone.length} article${gone.length > 1 ? 's' : ''} retiré${gone.length > 1 ? 's' : ''} de la commande : ne ser${gone.length > 1 ? 'ont' : 'a'} pas livré${gone.length > 1 ? 's' : ''}`),
+      gone.map((l) => h('p', {}, h('b', {}, l.name), h('small', {}, `Réf. ${l.ref} · ${l.qty} × ${l.unitLabel}${l.removedReason ? ' · ' + l.removedReason : ''}`)))) : null,
   ].filter(Boolean);
 }
 
@@ -621,6 +644,9 @@ function groupLines(lines) {
 let catalogueQuery = '';
 const UNIT_NAMES = { piece: 'pièce', boite: 'boîte', carton: 'carton', palette: 'palette' };
 
+// Mention « rupture de stock », avec la date de retour quand elle est connue.
+const stockText = (p) => (p.stockBackOn ? `Rupture de stock · retour prévu le ${frDay(p.stockBackOn)}` : 'Rupture de stock');
+
 // Compteur − n + relié à une ligne du panier du client en cours.
 function cartStepper(productId, unit, label) {
   const read = () => getCart().find((l) => l.productId === productId && l.unit === unit && !l.implantationId)?.qty || 0;
@@ -647,7 +673,8 @@ function cartStepper(productId, unit, label) {
 function productRow(p) {
   const priced = p.priceCents != null;
   let side = null;
-  if (priced && state.client) {
+  if (p.outOfStock) side = h('span', { class: 'chip st-annulee stock' }, 'Rupture');
+  else if (priced && state.client) {
     // Client en cours : la quantité se règle directement dans la liste et part au panier.
     side = h('div', { class: 'rowqty' },
       cartStepper(p.id, p.unit, p.name),
@@ -661,7 +688,8 @@ function productRow(p) {
     h('button', { class: 'rowmain', onclick: () => go(`/produit/${p.id}`) },
       h('div', { class: 'thumb' }, p.imageUrl ? photo(p.imageUrl, { alt: '', loading: 'lazy' }) : icon('box', 26)),
       h('div', { class: 'grow' }, h('b', {}, p.name), h('small', {}, `Réf. ${p.ref}${p.code ? ' · ' + p.code : ''}`),
-        priced ? h('small', { class: 'price' }, eur(p.priceCents)) : null)),
+        priced ? h('small', { class: 'price' }, eur(p.priceCents)) : null,
+        p.outOfStock ? h('small', { class: 'stockout' }, stockText(p)) : null)),
     side);
 }
 async function catalogueView(categoryId) {
@@ -718,6 +746,7 @@ async function productView(id) {
     p.imageUrl ? photo(p.imageUrl, { class: 'hero', alt: p.name }) : h('div', { class: 'hero ph' }, icon('box', 64)),
     h('h2', {}, p.name),
     h('p', { class: 'muted' }, [`Réf. ${p.ref}`, p.code && `Code ${p.code}`, p.category].filter(Boolean).join(' · ')),
+    p.outOfStock ? h('div', { class: 'card blocked', role: 'status' }, h('h3', {}, stockText(p)), h('p', {}, "Cet article ne peut pas être commandé pour l'instant.")) : null,
     p.promos.map((x) => h('div', { class: 'promo-line' }, icon('tag', 16),
       `${x.title} : -${pctText(x.discountPct)} dès ${x.minQty} pièce${x.minQty > 1 ? 's' : ''}` + (x.endsOn ? ` (jusqu'au ${frDay(x.endsOn)})` : ''))),
     h('h3', {}, 'Prix HT'),
@@ -731,7 +760,7 @@ async function productView(id) {
         h('td', { class: 'num' }, u.netCents !== u.baseCents ? h('s', {}, eur(u.baseCents)) : null),
         h('td', { class: 'num' }, h('b', {}, eur(u.netCents)), u.promo ? h('em', { class: 'promo' }, ' promo') : null))))),
     p.units.length ? null : h('p', { class: 'muted' }, "Prix pas encore défini : cet article ne peut pas être commandé pour l'instant."),
-    p.units.length ? h('button', { class: 'btn primary big', onclick: () => addProduct(p.id) }, icon('cart', 22), 'Ajouter au panier') : null,
+    p.units.length && !p.outOfStock ? h('button', { class: 'btn primary big', onclick: () => addProduct(p.id) }, icon('cart', 22), 'Ajouter au panier') : null,
     p.description ? [h('h3', {}, 'Description'), h('p', { class: 'desc' }, p.description)] : null,
     p.specs.length ? [h('h3', {}, 'Fiche technique'),
       h('table', { class: 'specs' }, h('tbody', {}, p.specs.map(([k, v]) => (v
@@ -751,7 +780,8 @@ async function ordersView() {
     $view.replaceChildren(h('div', { class: 'pad' }, h('div', { class: 'rows' },
       orders.length ? orders.map((o) => h('button', { class: 'row', onclick: () => go(`/commande/${o.id}`) },
         h('div', { class: 'grow' }, h('b', {}, o.client.name), h('small', {}, `${o.number} · ${frDate(o.createdAt)}`)),
-        h('div', { class: 'right-col' }, h('b', {}, eur(o.totalCents)), statusChip(o))))
+        h('div', { class: 'right-col' }, h('b', {}, eur(o.totalCents)), statusChip(o),
+          o.removedCount ? h('span', { class: 'chip st-annulee' }, `${o.removedCount} article${o.removedCount > 1 ? 's' : ''} retiré${o.removedCount > 1 ? 's' : ''}`) : null)))
       : empty('Aucune commande pour le moment.'))));
   } catch (e) {
     fail(e);
@@ -1006,8 +1036,8 @@ async function implantationView() {
                 h('button', { 'aria-label': 'Plus', onclick: () => change(l, l.qty + 1) }, icon('plus', 18)))));
         }) : empty('Tous les articles ont été retirés.')),
         base.unavailable.length ? h('div', { class: 'card warn' },
-          h('h3', {}, `${base.unavailable.length} référence${base.unavailable.length > 1 ? 's' : ''} sans prix, non ajoutée${base.unavailable.length > 1 ? 's' : ''}`),
-          base.unavailable.map((u) => h('small', {}, `${u.ref} · ${u.name} (${u.qty} × ${u.unitLabel})`))) : null,
+          h('h3', {}, `${base.unavailable.length} référence${base.unavailable.length > 1 ? 's' : ''} non ajoutée${base.unavailable.length > 1 ? 's' : ''}`),
+          base.unavailable.map((u) => h('small', {}, `${u.ref} · ${u.name} (${u.qty} × ${u.unitLabel}) — ${u.reason || 'sans prix'}`))) : null,
         h('div', { class: 'card' }, h('h3', {}, 'Ajouter un article à cette implantation'),
           searchBar('Référence ou nom…', '', search), results),
         h('div', { class: 'totals' }, h('div', { class: 'total' }, h('span', {}, "Total de l'implantation (HT)"), h('b', {}, eur(quote.totalCents)))),
@@ -1169,7 +1199,7 @@ async function deliveryView(id) {
       c.manager_name || c.phone ? h('p', { class: 'muted' }, 'Contact : ', [c.manager_name, c.manager_phone || c.phone].filter(Boolean).join(' · ')) : null,
       h('p', { class: 'muted' }, `${o.number} · ${o.province}`),
       o.note ? h('p', { class: 'note' }, o.note) : null),
-    h('div', { class: 'cartlines' }, lines.map((l) => h('div', { class: 'cartline' },
+    h('div', { class: 'cartlines' }, lines.filter((l) => !l.removed).map((l) => h('div', { class: 'cartline' },
       h('div', { class: 'grow' }, h('b', {}, l.name), h('small', {}, `Réf. ${l.ref}${l.implantationName ? ' · implantation ' + l.implantationName : ''}`)),
       h('b', {}, `${l.qty} × ${l.unitLabel.toLowerCase()}`)))),
     pending ? h('div', { class: 'card stack' },

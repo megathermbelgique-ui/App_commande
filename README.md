@@ -37,6 +37,8 @@ Les délégués se créent dans l'interface PC, onglet **Utilisateurs**.
 | `PORT` | Port d'écoute | `3000` |
 | `DATA_DIR` | Dossier de la base de données | `./data` |
 | `ADMIN_USER` / `ADMIN_PASSWORD` | Premier compte administrateur | `admin` / aléatoire |
+| `SMTP_URL` | Compte d'envoi des e-mails, ex. `smtp://utilisateur:motdepasse@serveur:587` | aucun e-mail envoyé |
+| `MAIL_FROM` | Expéditeur des e-mails, ex. `"Ma société <facturation@exemple.be>"` | celui du compte |
 | `SEED_DEMO` | `0` pour ne pas charger les données de démonstration | chargées |
 
 ## Installer sur iPhone / iPad
@@ -107,6 +109,26 @@ Supprimer un délégué conserve ses commandes et ses clients.
   les factures et notes de crédit du mois, le total du client, et le total général. Montants hors TVA.
 - **Limite de crédit** : réglée dans la fiche du client. L'encours compte les commandes non annulées et non payées, TVA comprise.
   Une commande est refusée si l'encours plus cette commande dépasse la limite, ou si le client est mis « en attente ».
+
+- **Rappels de paiement** : bouton « Envoyer un rappel » sur une facture impayée, ou envoi automatique tous les N jours après
+  l'échéance (Paramètres). Le rappel part par e-mail au client avec la lettre et la facture en pièces jointes si `SMTP_URL` est
+  défini ; sinon il est compté et la lettre PDF est à envoyer soi-même. Sans e-mail configuré, aucun rappel automatique ne part.
+- **Rupture de stock** : dans la fiche d'un article, pour une durée indéterminée ou jusqu'à une date de retour. L'article reste
+  visible dans l'application mais n'est plus commandable.
+- **Retirer un article d'une commande** : dans une commande pas encore facturée, « Retirer (rupture) » avec un motif. L'article
+  n'est ni livré, ni facturé, ni mis en reliquat ; le total est recalculé, le délégué le voit dans l'application, et le client
+  est prévenu par e-mail si l'envoi est configuré.
+
+## Rôles, prix d'achat et statistiques
+
+- **Rôles** : Administrateur (tous les accès), Bureau (interface PC, uniquement les parties cochées dans sa fiche),
+  Délégué et Livreur (application). Les accès à cocher : commandes, factures, chiffres des délégués et statistiques, articles,
+  prix d'achat et marges, clients, identifiants, paramètres. Seul un administrateur crée les comptes du bureau et règle leurs accès.
+- **Prix d'achat** : par conditionnement, dans la fiche article ou par Excel (colonne `prix_achat`). Visibles seulement avec
+  l'accès « prix d'achat et marges » ; ils ne sont jamais envoyés à l'application des délégués.
+- **Commissions** : un pourcentage par délégué, appliqué à son chiffre facturé net (factures moins notes de crédit).
+- **Statistiques** : par mois ou par année, chiffre d'affaires facturé, coût d'achat, commissions, autres charges saisies à la
+  main et marge nette, avec des camemberts (répartition du chiffre, détail des charges, chiffre par délégué et par catégorie).
 
 > Les factures produites ici sont des documents PDF. Elles ne sont pas des factures électroniques structurées (Peppol) :
 > à vérifier avec votre comptable avant de les utiliser comme factures officielles.

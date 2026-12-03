@@ -4,7 +4,7 @@ const dNorm = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').to
 const dErr = (status, message) => Object.assign(new Error(message), { status });
 const D_UNITS = { piece: 'Pièce', boite: 'Boîte', carton: 'Carton', palette: 'Palette' };
 const D_STATUS = { recue: 'Reçue', preparation: 'En préparation', expediee: 'Expédiée', livree: 'Livrée', annulee: 'Annulée' };
-const D_KEY = 'demo-admin:v4';
+const D_KEY = 'demo-admin:v5';
 let dState = null;
 let dUser = null;
 try { dUser = JSON.parse(sessionStorage.getItem(D_KEY + ':user')); } catch {}
@@ -37,8 +37,37 @@ const dPromoOut = (x) => {
 const dToday = () => new Date().toISOString().slice(0, 10);
 const dEuros = (cents) => (cents / 100).toFixed(2).replace('.', ',') + ' €';
 // Champs calculés d'une commande (retard de paiement, total TTC, province).
-const dOrder = (o) => ({ ...o, proof: undefined, creditNotes: undefined, creditedCents: (o.creditNotes || []).reduce((t, n) => t + n.amountCents, 0), statusLabel: D_STATUS[o.status], province: deliveryProvince(o.client),
+const dOrder = (o) => ({ ...o, proof: undefined, creditNotes: undefined, removedCount: o.lines.filter((l) => l.removed).length, creditedCents: (o.creditNotes || []).reduce((t, n) => t + n.amountCents, 0), statusLabel: D_STATUS[o.status], province: deliveryProvince(o.client),
   totalTtcCents: Math.round(o.totalCents * (1 + o.vatPct / 100)), late: !!o.invoiceNumber && !o.paidOn && !!o.dueOn && o.dueOn < dToday() });
+// Statistiques d'une période (mêmes règles que le serveur).
+function dStats(period) {
+  const S = dState;
+  const inv = S.orders.filter((o) => o.invoiceNumber && o.status !== 'annulee' && o.invoicedOn.startsWith(period));
+  const notes = S.orders.flatMap((o) => (o.creditNotes || []).filter((n) => n.createdOn.startsWith(period)).map((n) => ({ ...n, userName: o.userName })));
+  const invoices = inv.reduce((t, o) => t + o.totalCents, 0);
+  const credits = notes.reduce((t, n) => t + n.amountCents, 0);
+  const lines = inv.flatMap((o) => o.lines.filter((l) => !l.removed));
+  const cost = lines.filter((l) => l.costCents != null).reduce((t, l) => t + l.costCents * l.qty, 0);
+  const noCost = lines.filter((l) => l.costCents == null);
+  const map = new Map();
+  const slot = (name) => map.get(name) || map.set(name, { name, revenueCents: 0, commissionPct: S.users.find((u) => u.name === name)?.commissionPct || 0 }).get(name);
+  for (const o of inv) slot(o.userName).revenueCents += o.totalCents;
+  for (const n of notes) slot(n.userName).revenueCents -= n.amountCents;
+  const byDelegate = [...map.values()].map((d) => ({ ...d, commissionCents: Math.round(d.revenueCents * d.commissionPct / 100) })).sort((a, b) => b.revenueCents - a.revenueCents);
+  const cats = new Map();
+  for (const l of lines) {
+    const name = dCat(S.products.find((p) => p.id === l.productId)?.categoryId) || 'Sans catégorie';
+    cats.set(name, (cats.get(name) || 0) + l.netCents * l.qty);
+  }
+  const charges = S.charges.filter((c) => c.month.startsWith(period));
+  const other = charges.reduce((t, c) => t + c.amountCents, 0);
+  const commissions = byDelegate.reduce((t, d) => t + d.commissionCents, 0);
+  const revenue = invoices - credits;
+  return { period, revenueCents: revenue, invoicesCents: invoices, creditsCents: credits, commissionsCents: commissions, chargesCents: other, charges, byDelegate,
+    byCategory: [...cats].map(([name, revenueCents]) => ({ name, revenueCents })).sort((a, b) => b.revenueCents - a.revenueCents),
+    withCost: true, costCents: cost, marginCents: revenue - cost - commissions - other, linesWithoutCost: noCost.length,
+    revenueWithoutCostCents: noCost.reduce((t, l) => t + l.netCents * l.qty, 0) };
+}
 // Relevé mensuel d'un délégué (mêmes règles que le serveur).
 function dStatement(month, userName) {
   const clients = [];
@@ -59,8 +88,10 @@ function dStatement(month, userName) {
   clients.sort((a, b) => a.name.localeCompare(b.name, 'fr'));
   const all = clients.flatMap((c) => c.rows);
   const sum = (type) => all.filter((r) => r.type === type).reduce((t, r) => t + r.amountCents, 0);
-  return { delegate: userName, month, clients, invoicesCents: sum('facture'), creditsCents: sum('credit'),
-    totalCents: sum('facture') + sum('credit'), invoiceCount: all.filter((r) => r.type === 'facture').length };
+  const total = sum('facture') + sum('credit');
+  const commissionPct = dState.users.find((u) => u.name === userName)?.commissionPct || 0;
+  return { delegate: userName, month, clients, invoicesCents: sum('facture'), creditsCents: sum('credit'), totalCents: total,
+    invoiceCount: all.filter((r) => r.type === 'facture').length, commissionPct, commissionCents: Math.round(total * commissionPct / 100) };
 }
 function dCredit(c) {
   const outstandingCents = dState.orders.filter((o) => o.clientId === c.id && o.status !== 'annulee' && !o.paidOn)
@@ -81,7 +112,8 @@ function dSaveUnits(p, units) {
     const ean = String(u.ean || '').trim();
     const clash = ean && dState.products.find((x) => x.id !== p.id && x.units.some((y) => y.ean === ean));
     if (clash) throw dErr(400, `Le code-barres ${ean} est déjà utilisé par l'article ${clash.ref}.`);
-    out.push({ unit: u.unit, qty: u.unit === 'piece' ? 1 : Math.max(1, Math.floor(Number(u.qty)) || 1), priceCents: Math.max(0, Math.round(Number(u.priceCents)) || 0), ean });
+    out.push({ unit: u.unit, qty: u.unit === 'piece' ? 1 : Math.max(1, Math.floor(Number(u.qty)) || 1), priceCents: Math.max(0, Math.round(Number(u.priceCents)) || 0), ean,
+      costCents: u.costCents == null || u.costCents === '' ? null : Math.round(Number(u.costCents)) });
   }
   p.units = out.sort((a, b) => a.qty - b.qty);
 }
@@ -96,7 +128,7 @@ async function api(path, { method = 'GET', body } = {}) {
   if (route === '/login') {
     const name = String(body.username || '').trim();
     if (!name || !body.password) throw dErr(401, "Entrez un nom d'utilisateur et un mot de passe.");
-    dUser = { id: 1, username: name, name: S.users[0].name, role: 'admin', active: true };
+    dUser = { id: 1, username: name, name: S.users[0].name, role: 'admin', active: true, permissions: Object.keys(S.permissions) };
     try { sessionStorage.setItem(D_KEY + ':user', JSON.stringify(dUser)); } catch {}
     return { user: dUser };
   }
@@ -122,6 +154,37 @@ async function api(path, { method = 'GET', body } = {}) {
     }
     return done({ order: dOrder(o) });
   }
+  if ((m = route.match(/^\/admin\/orders\/(\d+)\/lines\/(\d+)\/(remove|restore)$/))) {
+    const o = dFind(S.orders, m[1], 'Commande');
+    const line = o.lines.find((l) => l.id === Number(m[2]));
+    if (!line) throw dErr(404, 'Ligne introuvable.');
+    if (o.invoiceNumber) throw dErr(400, 'Commande déjà facturée : faites une note de crédit.');
+    if (['livree', 'annulee'].includes(o.status)) throw dErr(400, 'Cette commande ne peut plus être modifiée.');
+    line.removed = m[3] === 'remove';
+    line.removedReason = line.removed ? String(body?.reason || 'Rupture de stock') : '';
+    o.totalCents = o.lines.filter((l) => !l.removed).reduce((t, l) => t + l.netCents * l.qty, 0);
+    o.changedAt = dToday();
+    return done({ order: dOrder(o), notice: line.removed ? { sent: false, reason: "L'envoi d'e-mails n'existe pas dans la démonstration." } : null });
+  }
+  if ((m = route.match(/^\/admin\/orders\/(\d+)\/reminder$/))) {
+    const o = dFind(S.orders, m[1], 'Commande');
+    if (!o.invoiceNumber || o.paidOn) throw dErr(400, "Un rappel ne concerne qu'une facture impayée.");
+    o.reminders = (o.reminders || 0) + 1;
+    o.lastReminderOn = dToday();
+    return done({ order: dOrder(o), emailed: false, reason: "L'envoi d'e-mails n'existe pas dans la démonstration." });
+  }
+  if ((m = route.match(/^\/admin\/products\/(\d+)\/stock$/))) {
+    const p = dFind(S.products, m[1], 'Article');
+    Object.assign(p, { stockOut: !!body.out, stockBackOn: body.out ? body.backOn || '' : '' });
+    return done({ ok: true });
+  }
+  if (route === '/admin/stats') return dStats(query.get('period') || dToday().slice(0, 7));
+  if (route === '/admin/charges' && method === 'POST') {
+    if (!String(body.label || '').trim() || !(body.amountCents > 0)) throw dErr(400, 'Libellé et montant sont obligatoires.');
+    S.charges.push({ id: dNext(S.charges), month: body.month, label: body.label.trim(), amountCents: Math.round(body.amountCents) });
+    return done({ ok: true });
+  }
+  if ((m = route.match(/^\/admin\/charges\/(\d+)$/))) { S.charges = S.charges.filter((c) => c.id !== Number(m[1])); return done({ ok: true }); }
   if ((m = route.match(/^\/admin\/orders\/(\d+)\/credit-note$/))) {
     const o = dFind(S.orders, m[1], 'Commande');
     const amount = Math.round(Number(body.amountCents)) || 0;
@@ -140,7 +203,8 @@ async function api(path, { method = 'GET', body } = {}) {
     const names = [...new Set(S.orders.map((o) => o.userName))].sort((a, b) => a.localeCompare(b, 'fr'));
     return { month, delegates: names.map((n) => {
       const st = dStatement(month, n);
-      return { name: n, clients: st.clients.length, invoiceCount: st.invoiceCount, invoicesCents: st.invoicesCents, creditsCents: st.creditsCents, totalCents: st.totalCents };
+      return { name: n, clients: st.clients.length, invoiceCount: st.invoiceCount, invoicesCents: st.invoicesCents, creditsCents: st.creditsCents, totalCents: st.totalCents,
+        commissionPct: st.commissionPct, commissionCents: st.commissionCents };
     }) };
   }
   if (route === '/admin/credit') {
@@ -194,7 +258,8 @@ async function api(path, { method = 'GET', body } = {}) {
     const list = S.products.filter((p) => (!cat || p.categoryId === cat) && (!t.length || t.every((x) => dProductText(p).includes(x))))
       .sort((a, b) => a.name.localeCompare(b.name, 'fr')).slice(0, 300);
     return { products: list.map((p) => ({ id: p.id, ref: p.ref, code: p.code, name: p.name, active: p.active !== false ? 1 : 0,
-      categoryId: p.categoryId, category: dCat(p.categoryId), priceCents: p.units.length ? p.units[0].priceCents : null })) };
+      categoryId: p.categoryId, category: dCat(p.categoryId), priceCents: p.units.length ? p.units[0].priceCents : null,
+      outOfStock: !!p.stockOut && (!p.stockBackOn || p.stockBackOn >= dToday()), stockBackOn: p.stockBackOn || '' })) };
   }
   if (route === '/admin/products' && method === 'POST' || (m = route.match(/^\/admin\/products\/(\d+)$/))) {
     const p = m ? dFind(S.products, m[1], 'Article') : { id: dNext(S.products), units: [], specs: [] };
@@ -205,7 +270,8 @@ async function api(path, { method = 'GET', body } = {}) {
     if (S.products.some((x) => x.id !== p.id && x.ref.toLowerCase() === ref.toLowerCase())) throw dErr(400, `La référence ${ref} existe déjà.`);
     dSaveUnits(p, body.units);
     Object.assign(p, { ref, name, code: String(body.code || '').trim(), categoryId: body.categoryId ? Number(body.categoryId) : null,
-      description: String(body.description || ''), specs: body.specs || [], imageUrl: String(body.imageUrl || ''), active: body.active !== false });
+      description: String(body.description || ''), specs: body.specs || [], imageUrl: String(body.imageUrl || ''), active: body.active !== false,
+      stockOut: !!body.stockOut, stockBackOn: body.stockOut ? body.stockBackOn || '' : '' });
     if (!m) S.products.push(p);
     return done({ product: p });
   }
@@ -286,13 +352,17 @@ async function api(path, { method = 'GET', body } = {}) {
   }
 
   // Identifiants
-  if (route === '/admin/users' && method === 'GET') return { users: [...S.users].sort((a, b) => a.username.localeCompare(b.username)) };
+  if (route === '/admin/users' && method === 'GET') {
+    return { permissions: S.permissions, users: [...S.users].sort((a, b) => a.username.localeCompare(b.username))
+      .map((u) => ({ commissionPct: 0, ...u, permissions: u.role === 'admin' ? Object.keys(S.permissions) : u.permissions || [] })) };
+  }
   if (route === '/admin/users' && method === 'POST') {
     const username = String(body.username || '').trim();
     if (!username) throw dErr(400, "Nom d'utilisateur obligatoire.");
     if (S.users.some((u) => u.username.toLowerCase() === username.toLowerCase())) throw dErr(400, "Ce nom d'utilisateur existe déjà.");
     if (String(body.password || '').length < 8) throw dErr(400, 'Le mot de passe doit contenir au moins 8 caractères.');
-    S.users.push({ id: dNext(S.users), username, name: String(body.name || ''), role: ['admin', 'livreur'].includes(body.role) ? body.role : 'delegue', active: true });
+    S.users.push({ id: dNext(S.users), username, name: String(body.name || ''), role: ['admin', 'bureau', 'livreur'].includes(body.role) ? body.role : 'delegue', active: true,
+      permissions: body.role === 'bureau' ? body.permissions || [] : [], commissionPct: Number(body.commissionPct) || 0 });
     return done({ ok: true });
   }
   if ((m = route.match(/^\/admin\/users\/(\d+)$/))) {
@@ -305,7 +375,8 @@ async function api(path, { method = 'GET', body } = {}) {
     }
     if (body.password && body.password.length < 8) throw dErr(400, 'Le mot de passe doit contenir au moins 8 caractères.');
     if (u.id === 1 && (body.role !== 'admin' || body.active === false)) throw dErr(400, 'Vous ne pouvez pas retirer vos propres droits administrateur.');
-    Object.assign(u, { name: String(body.name ?? u.name), role: ['admin', 'livreur'].includes(body.role) ? body.role : 'delegue', active: body.active !== false });
+    Object.assign(u, { name: String(body.name ?? u.name), role: ['admin', 'bureau', 'livreur'].includes(body.role) ? body.role : 'delegue', active: body.active !== false,
+      permissions: body.role === 'bureau' ? body.permissions || [] : [], commissionPct: Number(body.commissionPct) || 0 });
     return done({ ok: true });
   }
 
@@ -315,7 +386,7 @@ async function api(path, { method = 'GET', body } = {}) {
       for (const [k, v] of Object.entries(body)) S.settings[k] = k === 'franco_blocking' ? (v ? '1' : '0') : String(v);
       dSave();
     }
-    return { settings: S.settings };
+    return { settings: S.settings, mailConfigured: false };
   }
 
   // Imports Excel / CSV
@@ -450,13 +521,27 @@ async function dExport(url) {
   const query = new URLSearchParams(qs || '');
   const S = await dReady();
   let m;
+  if ((m = route.match(/^\/admin\/orders\/(\d+)\/reminder\.pdf$/))) {
+    const o = dFind(S.orders, m[1], 'Commande');
+    const PDFDocument = await dScript('pdfkit.standalone.js', 'PDFDocument');
+    const credited = (o.creditNotes || []).reduce((t, n) => t + n.amountCents, 0);
+    const doc = reminderPdf({ invoice_number: o.invoiceNumber, invoiced_on: o.invoicedOn, due_on: o.dueOn, client: o.client }, S.settings, null, PDFDocument,
+      { level: Math.max(1, o.reminders || 0), dueCents: Math.round((o.totalCents - credited) * (1 + o.vatPct / 100)),
+        daysLate: Math.max(0, Math.round((Date.parse(dToday()) - Date.parse(o.dueOn)) / 86400e3)) });
+    const chunks = [];
+    return { filename: `rappel-${o.invoiceNumber}.pdf`, data: await new Promise((resolve) => {
+      doc.on('data', (c) => chunks.push(c));
+      doc.on('end', () => resolve(new Blob(chunks, { type: 'application/pdf' })));
+    }) };
+  }
   if ((m = route.match(/^\/(?:admin\/)?orders\/(\d+)\/(pdf|invoice\.pdf|delivery\.pdf)$/))) {
     const o = dFind(S.orders, m[1], 'Commande');
     const kind = { pdf: 'commande', 'invoice.pdf': 'facture', 'delivery.pdf': 'livraison' }[m[2]];
     const PDFDocument = await dScript('pdfkit.standalone.js', 'PDFDocument');
     const lines = o.lines.map((l) => ({ ref: l.ref, name: l.name, qty: l.qty, unit_qty: l.unitQty, unitLabel: l.unitLabel,
       net_cents: l.netCents, discount_pct: l.discountPct, promo: l.promo, total_cents: l.totalCents,
-      implantation_id: l.implantationId, implantation_name: l.implantationName, extra_pct: l.extraPct }));
+      implantation_id: l.implantationId, implantation_name: l.implantationName, extra_pct: l.extraPct,
+      removed: !!l.removed, removed_reason: l.removedReason || '' }));
     const proof = o.proof ? { received_by: o.proof.receivedBy, signature: o.proof.signature, created_at: o.proof.createdAt, user_name: o.proof.userName } : null;
     const doc = orderPdf({ number: o.number, created_at: o.createdAt, user_name: o.userName, status: o.status, note: o.note,
       total_cents: o.totalCents, vat_pct: o.vatPct, client: o.client, invoice_number: o.invoiceNumber, invoiced_on: o.invoicedOn,

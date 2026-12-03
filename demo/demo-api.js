@@ -78,6 +78,7 @@ function demoDetail(p, client) {
     id: p.id, ref: p.ref, code: p.code, name: p.name, categoryId: p.categoryId,
     category: demoData.categories.find((c) => c.id === p.categoryId)?.name || '', description: p.description,
     specs: p.specs, imageUrl: p.imageUrl, clientDiscountPct: client ? client.discountPct || 0 : 0,
+    outOfStock: !!p.stockOut, stockBackOn: p.stockOut ? p.stockBackOn || '' : '',
     units: p.units.map((u) => ({ unit: u.unit, label: DEMO_UNITS[u.unit], qty: u.qty, ean: u.ean, saving: demoSaving(u, p.units[0]), ...demoPrice(p, u, client, u.qty) })),
     promos: demoPromos(p.id),
   };
@@ -100,12 +101,13 @@ function demoQuote(client, lines) {
     totalCents += pr.netCents * qty;
     return { productId: p.id, ref: p.ref, name: p.name, unit: u.unit, unitLabel: DEMO_UNITS[u.unit], unitQty: u.qty, qty, ...pr, totalCents: pr.netCents * qty,
       implantationId: plan ? plan.id : null, implantationName: plan ? `${plan.name} — ${String(plan.meters).replace('.', ',')} m` : '',
-      hint: plan ? null : demoHint(p.units, u, qty) };
+      hint: plan ? null : demoHint(p.units, u, qty), outOfStock: !!p.stockOut };
   });
   const missingCents = Math.max(0, DEMO_FRANCO - totalCents);
   const credit = demoCredit(client, totalCents);
-  return { lines: out, totalCents, francoCents: DEMO_FRANCO, missingCents, francoBlocking: true, credit,
-    canOrder: out.length > 0 && missingCents === 0 && !(credit && credit.blocked) };
+  const gone = out.filter((l) => l.outOfStock).map((l) => l.ref);
+  return { lines: out, totalCents, francoCents: DEMO_FRANCO, missingCents, francoBlocking: true, credit, outOfStock: gone,
+    canOrder: out.length > 0 && missingCents === 0 && !(credit && credit.blocked) && !gone.length };
 }
 const demoTokens = (q) => demoNorm(q).split(/\s+/).filter(Boolean);
 const demoClient = (id) => {
@@ -140,7 +142,8 @@ async function api(path, { method = 'GET', body } = {}) {
     const list = demoData.products.filter((p) => (!cat || p.categoryId === cat) && t.every((x) => p.search.includes(x)))
       .sort((a, b) => a.name.localeCompare(b.name, 'fr')).slice(0, 300);
     return { products: list.map((p) => ({ id: p.id, ref: p.ref, code: p.code, name: p.name, imageUrl: p.imageUrl, categoryId: p.categoryId,
-      priceCents: p.units.length ? p.units[0].priceCents : null, unit: p.units[0]?.unit || null, unitCount: p.units.length })) };
+      priceCents: p.units.length ? p.units[0].priceCents : null, unit: p.units[0]?.unit || null, unitCount: p.units.length,
+      outOfStock: !!p.stockOut, stockBackOn: p.stockBackOn || '' })) };
   }
   if ((m = route.match(/^\/products\/(\d+)$/))) {
     const p = demoData.byId.get(Number(m[1]));
@@ -164,12 +167,13 @@ async function api(path, { method = 'GET', body } = {}) {
   if ((m = route.match(/^\/implantations\/(\d+)$/))) {
     const x = demoData.implantations.find((e) => e.id === Number(m[1]));
     if (!x) throw demoErr(404, 'Implantation introuvable.');
-    const quote = demoQuote(client, x.items.map((i) => ({ ...i, implantationId: x.id })));
+    const stocked = (i) => !demoData.byId.get(i.productId)?.stockOut;
+    const quote = demoQuote(client, x.items.filter(stocked).map((i) => ({ ...i, implantationId: x.id })));
     const priced = new Set(quote.lines.map((l) => `${l.productId}:${l.unit}`));
     return { implantation: { id: x.id, name: x.name, meters: x.meters, extraPct: x.extraPct || 0 }, lines: quote.lines, totalCents: quote.totalCents,
       unavailable: x.items.filter((i) => !priced.has(`${i.productId}:${i.unit}`)).map((i) => {
         const p = demoData.byId.get(i.productId);
-        return { ref: p?.ref || '', name: p?.name || '', qty: i.qty, unitLabel: DEMO_UNITS[i.unit] };
+        return { ref: p?.ref || '', name: p?.name || '', qty: i.qty, unitLabel: DEMO_UNITS[i.unit], reason: p?.stockOut ? 'rupture de stock' : 'sans prix' };
       }) };
   }
   if (route === '/clients' && method === 'GET') {
@@ -202,6 +206,7 @@ async function api(path, { method = 'GET', body } = {}) {
     const quote = demoQuote(c, body.lines);
     if (!quote.lines.length) throw demoErr(400, 'Le panier est vide.');
     if (quote.credit?.blocked) throw demoErr(400, quote.credit.reason);
+    if (quote.outOfStock.length) throw demoErr(400, `Article(s) en rupture de stock : ${quote.outOfStock.join(', ')}. Retirez-les du panier.`);
     if (!quote.canOrder) throw demoErr(400, 'Franco non atteint.');
     const id = demoMem.orders.length + 1;
     const order = { id, number: `CMD-${new Date().getFullYear()}-${String(id).padStart(5, '0')}`, status: 'recue', statusLabel: DEMO_STATUS.recue,

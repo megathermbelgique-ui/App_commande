@@ -297,3 +297,8 @@ details.plan > .btn { margin: 8px 14px 12px; width: calc(100% - 28px); }
 em.save { display: block; font-size: .85rem; }
 .sigpad { width: 100%; aspect-ratio: 900 / 330; border: 2px dashed #9aa2ad; border-radius: 12px; background: #fff; touch-action: none; }
 .proofphoto { width: 100%; border-radius: 12px; }
+
+/* Rupture de stock */
+.stockout { color: var(--err); font-weight: 600; }
+.chip.stock { align-self: center; margin-right: 12px; }
+.card.blocked p small { display: block; }
