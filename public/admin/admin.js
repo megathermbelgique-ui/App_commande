@@ -74,6 +74,30 @@ function ask(text, okLabel = 'Confirmer') {
   });
 }
 
+// Lit une image choisie sur l'ordinateur (PNG ou JPEG), la réduit si elle est grande, et la renvoie en « data URL ».
+// Un PNG reste un PNG (fond transparent conservé), le reste devient un JPEG.
+function readImage(file, maxSide) {
+  return new Promise((resolve, reject) => {
+    if (!/^image\/(png|jpeg)$/.test(file.type)) return reject(new Error('Choisissez une image PNG ou JPEG.'));
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Fichier illisible.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Image illisible.'));
+      img.onload = () => {
+        const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+        const cv = document.createElement('canvas');
+        cv.width = Math.round(img.width * scale);
+        cv.height = Math.round(img.height * scale);
+        cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+        resolve(file.type === 'image/png' ? cv.toDataURL('image/png') : cv.toDataURL('image/jpeg', 0.85));
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 // Question avec un motif à saisir. Renvoie le texte, ou null si la personne annule.
 function askText(title, help, initial = '') {
   return new Promise((resolve) => {
@@ -282,6 +306,7 @@ async function orderModal(id) {
       o.invoiceNumber
         ? h('div', { class: 'toolbar', style: { margin: 0 } },
             h('span', {}, h('b', {}, o.invoiceNumber), ` du ${frDay(o.invoicedOn)} · échéance ${frDay(o.dueOn)} · `, payChip(o),
+              o.structuredRef ? [h('br'), 'Communication structurée : ', h('b', {}, o.structuredRef)] : null,
               o.lastReminderOn ? ` · dernier rappel le ${frDay(o.lastReminderOn)}` : ''),
             fileLink('btn small', `/api/admin/orders/${o.id}/invoice.pdf?dl=1`, 'Facture PDF'),
             h('button', { class: 'btn small', type: 'button', onclick: () => creditNoteModal(o, () => { dlg.close(); reload(); orderModal(id).catch(oops); }) }, 'Note de crédit…'),
@@ -587,6 +612,24 @@ async function productModal(id, categories) {
   const desc = area(p.description, 3);
   const specs = area(p.specs.map(([k, v]) => (v ? `${k}: ${v}` : k)).join('\n'), 6);
   const image = text(p.imageUrl, { placeholder: 'https://…' });
+  const photoPreview = h('div', { class: 'photopreview' });
+  const drawPhoto = () => photoPreview.replaceChildren(image.value
+    ? h('img', { src: image.value, alt: 'Photo de l\'article', onerror: () => photoPreview.replaceChildren(h('span', { class: 'muted' }, 'Aperçu indisponible')) })
+    : h('span', { class: 'muted' }, 'Pas de photo'));
+  image.addEventListener('change', drawPhoto);
+  const photoFile = h('input', { type: 'file', accept: 'image/png,image/jpeg', hidden: true, onchange: async () => {
+    const file = photoFile.files[0];
+    photoFile.value = '';
+    if (!file) return;
+    try {
+      const { url } = await api('/admin/uploads', { method: 'POST', body: { dataUrl: await readImage(file, 1000) } });
+      image.value = url;
+      drawPhoto();
+    } catch (e) {
+      oops(e);
+    }
+  } });
+  drawPhoto();
   const active = check('Article actif (visible dans l\'application)', p.active);
   const rows = UNITS.map(([unit, label]) => {
     const u = p.units.find((x) => x.unit === unit);
@@ -633,7 +676,14 @@ async function productModal(id, categories) {
   }).filter(Boolean));
   drawBarcodes();
   modal(id ? `Article ${p.ref}` : 'Nouvel article', [
-    h('div', { class: 'grid4' }, f('Référence *', ref), f('Code article', code), f('Catégorie', cat), f('Photo (adresse https)', image)),
+    h('div', { class: 'grid3' }, f('Référence *', ref), f('Code article', code), f('Catégorie', cat)),
+    h('fieldset', {}, h('legend', {}, 'Photo'),
+      h('div', { class: 'photorow' }, photoPreview,
+        h('div', { class: 'grow' },
+          h('div', { class: 'toolbar', style: { margin: 0 } }, photoFile,
+            h('button', { class: 'btn', type: 'button', onclick: () => photoFile.click() }, 'Choisir une image (PNG ou JPEG)…'),
+            h('button', { class: 'btn danger', type: 'button', onclick: () => { image.value = ''; drawPhoto(); } }, 'Retirer la photo')),
+          f('ou adresse https d\'une photo en ligne', image)))),
     f('Nom *', name),
     f('Description', desc),
     f('Fiche technique — une caractéristique par ligne, « Nom: valeur » (une ligne sans « : » devient un sous-titre)', specs),
@@ -940,7 +990,23 @@ async function settingsTab() {
   const blocking = check('Empêcher l\'envoi d\'une commande tant que le franco n\'est pas atteint', s.franco_blocking === '1');
   const vat = text(String(s.vat_pct).replace('.', ','), { inputmode: 'decimal' });
   const days = h('input', { type: 'number', min: 0, value: s.payment_days ?? 30 });
-  const company = { company_iban: text(s.company_iban), company_name: text(s.company_name), company_address: area(s.company_address, 3), company_vat: text(s.company_vat),
+  let logo = s.company_logo || '';
+  const logoBox = h('div', { class: 'photopreview logo' });
+  const drawLogo = () => logoBox.replaceChildren(logo ? h('img', { src: logo, alt: 'Logo de la société' }) : h('span', { class: 'muted' }, 'Pas de logo'));
+  const logoFile = h('input', { type: 'file', accept: 'image/png,image/jpeg', hidden: true, onchange: async () => {
+    const file = logoFile.files[0];
+    logoFile.value = '';
+    if (!file) return;
+    try {
+      logo = await readImage(file, 600);
+      drawLogo();
+      status.textContent = 'Logo choisi : pensez à enregistrer.';
+    } catch (e) {
+      oops(e);
+    }
+  } });
+  drawLogo();
+  const company = { company_bic: text(s.company_bic, { placeholder: 'ex. GKCCBEBB' }), company_iban: text(s.company_iban, { placeholder: 'BE00 0000 0000 0000' }), company_name: text(s.company_name), company_address: area(s.company_address, 3), company_vat: text(s.company_vat),
     company_phone: text(s.company_phone), company_email: text(s.company_email) };
   const status = h('span', { class: 'muted' });
   main.replaceChildren(
@@ -949,7 +1015,7 @@ async function settingsTab() {
       e.preventDefault();
       try {
         await api('/admin/settings', { method: 'PUT', body: { franco_cents: euroOut(franco.value) ?? 0, franco_blocking: blocking.input.checked,
-          vat_pct: num(vat.value), payment_days: Number(days.value), reminder_auto: remAuto.input.checked, reminder_days: Number(remDays.value), ...Object.fromEntries(Object.entries(company).map(([k, el]) => [k, el.value])) } });
+          company_logo: logo, vat_pct: num(vat.value), payment_days: Number(days.value), reminder_auto: remAuto.input.checked, reminder_days: Number(remDays.value), ...Object.fromEntries(Object.entries(company).map(([k, el]) => [k, el.value])) } });
         status.textContent = 'Enregistré.';
       } catch (err) {
         oops(err);
@@ -966,10 +1032,16 @@ async function settingsTab() {
           : h('div', { class: 'notice' }, h('b', {}, "L'envoi d'e-mails n'est pas configuré sur le serveur : "),
             "aucun rappel automatique ne part. Le bouton manuel enregistre le rappel et fournit la lettre PDF à envoyer vous-même. ",
             'La configuration (compte e-mail d\'envoi) se fait à l\'installation du serveur.')),
-      h('fieldset', {}, h('legend', {}, 'Votre société (en-tête des bons de commande PDF)'),
+      h('fieldset', {}, h('legend', {}, 'Votre société (en-tête des documents PDF)'),
         f('Nom', company.company_name), f('Adresse', company.company_address),
         h('div', { class: 'grid3' }, f('N° de TVA', company.company_vat), f('Téléphone', company.company_phone), f('E-mail', company.company_email)),
-        f('Compte bancaire (IBAN, imprimé sur les factures)', company.company_iban)),
+        h('div', { class: 'grid2' }, f('Compte bancaire (IBAN)', company.company_iban), f('BIC de la banque (facultatif)', company.company_bic)),
+        h('p', { class: 'muted' }, 'Avec un IBAN valide, chaque facture porte un code QR de virement et sa communication structurée (+++…+++).'),
+        h('div', { class: 'photorow' }, logoBox, h('div', { class: 'grow' },
+          h('div', { class: 'toolbar', style: { margin: 0 } }, logoFile,
+            h('button', { class: 'btn', type: 'button', onclick: () => logoFile.click() }, 'Choisir un logo (PNG ou JPEG)…'),
+            h('button', { class: 'btn danger', type: 'button', onclick: () => { logo = ''; drawLogo(); } }, 'Retirer le logo')),
+          h('p', { class: 'muted' }, 'Le logo apparaît en haut des bons de commande, factures, bons de livraison, rappels et relevés.')))),
       h('div', { class: 'toolbar', style: { margin: 0 } }, h('button', { class: 'btn primary', type: 'submit' }, 'Enregistrer'), status)));
 }
 

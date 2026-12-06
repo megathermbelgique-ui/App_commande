@@ -4,7 +4,7 @@ const dNorm = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').to
 const dErr = (status, message) => Object.assign(new Error(message), { status });
 const D_UNITS = { piece: 'Pièce', boite: 'Boîte', carton: 'Carton', palette: 'Palette' };
 const D_STATUS = { recue: 'Reçue', preparation: 'En préparation', expediee: 'Expédiée', livree: 'Livrée', annulee: 'Annulée' };
-const D_KEY = 'demo-admin:v5';
+const D_KEY = 'demo-admin:v6';
 let dState = null;
 let dUser = null;
 try { dUser = JSON.parse(sessionStorage.getItem(D_KEY + ':user')); } catch {}
@@ -37,7 +37,7 @@ const dPromoOut = (x) => {
 const dToday = () => new Date().toISOString().slice(0, 10);
 const dEuros = (cents) => (cents / 100).toFixed(2).replace('.', ',') + ' €';
 // Champs calculés d'une commande (retard de paiement, total TTC, province).
-const dOrder = (o) => ({ ...o, proof: undefined, creditNotes: undefined, removedCount: o.lines.filter((l) => l.removed).length, creditedCents: (o.creditNotes || []).reduce((t, n) => t + n.amountCents, 0), statusLabel: D_STATUS[o.status], province: deliveryProvince(o.client),
+const dOrder = (o) => ({ ...o, structuredRef: structuredRef(o.invoiceNumber)?.display || '', proof: undefined, creditNotes: undefined, removedCount: o.lines.filter((l) => l.removed).length, creditedCents: (o.creditNotes || []).reduce((t, n) => t + n.amountCents, 0), statusLabel: D_STATUS[o.status], province: deliveryProvince(o.client),
   totalTtcCents: Math.round(o.totalCents * (1 + o.vatPct / 100)), late: !!o.invoiceNumber && !o.paidOn && !!o.dueOn && o.dueOn < dToday() });
 // Statistiques d'une période (mêmes règles que le serveur).
 function dStats(period) {
@@ -177,6 +177,11 @@ async function api(path, { method = 'GET', body } = {}) {
     const p = dFind(S.products, m[1], 'Article');
     Object.assign(p, { stockOut: !!body.out, stockBackOn: body.out ? body.backOn || '' : '' });
     return done({ ok: true });
+  }
+  // Photo envoyée : dans la démonstration, l'image est gardée telle quelle dans la fiche.
+  if (route === '/admin/uploads') {
+    if (!/^data:image\/(png|jpeg);base64,/.test(String(body.dataUrl || ''))) throw dErr(400, 'Image invalide : choisissez un fichier PNG ou JPEG.');
+    return { url: body.dataUrl };
   }
   if (route === '/admin/stats') return dStats(query.get('period') || dToday().slice(0, 7));
   if (route === '/admin/charges' && method === 'POST') {
@@ -383,6 +388,7 @@ async function api(path, { method = 'GET', body } = {}) {
   // Paramètres
   if (route === '/admin/settings') {
     if (method === 'PUT') {
+      if (body.company_iban && !validIban(body.company_iban)) throw dErr(400, "Le numéro de compte IBAN n'est pas valide : vérifiez la saisie.");
       for (const [k, v] of Object.entries(body)) S.settings[k] = k === 'franco_blocking' ? (v ? '1' : '0') : String(v);
       dSave();
     }
@@ -524,6 +530,7 @@ async function dExport(url) {
   if ((m = route.match(/^\/admin\/orders\/(\d+)\/reminder\.pdf$/))) {
     const o = dFind(S.orders, m[1], 'Commande');
     const PDFDocument = await dScript('pdfkit.standalone.js', 'PDFDocument');
+    await dScript('qrcode.js', 'qrcode');
     const credited = (o.creditNotes || []).reduce((t, n) => t + n.amountCents, 0);
     const doc = reminderPdf({ invoice_number: o.invoiceNumber, invoiced_on: o.invoicedOn, due_on: o.dueOn, client: o.client }, S.settings, null, PDFDocument,
       { level: Math.max(1, o.reminders || 0), dueCents: Math.round((o.totalCents - credited) * (1 + o.vatPct / 100)),
@@ -538,6 +545,8 @@ async function dExport(url) {
     const o = dFind(S.orders, m[1], 'Commande');
     const kind = { pdf: 'commande', 'invoice.pdf': 'facture', 'delivery.pdf': 'livraison' }[m[2]];
     const PDFDocument = await dScript('pdfkit.standalone.js', 'PDFDocument');
+    await dScript('qrcode.js', 'qrcode');
+    const dueCents = Math.round((o.totalCents - (o.creditNotes || []).reduce((t, n) => t + n.amountCents, 0)) * (1 + o.vatPct / 100));
     const lines = o.lines.map((l) => ({ ref: l.ref, name: l.name, qty: l.qty, unit_qty: l.unitQty, unitLabel: l.unitLabel,
       net_cents: l.netCents, discount_pct: l.discountPct, promo: l.promo, total_cents: l.totalCents,
       implantation_id: l.implantationId, implantation_name: l.implantationName, extra_pct: l.extraPct,
@@ -545,7 +554,7 @@ async function dExport(url) {
     const proof = o.proof ? { received_by: o.proof.receivedBy, signature: o.proof.signature, created_at: o.proof.createdAt, user_name: o.proof.userName } : null;
     const doc = orderPdf({ number: o.number, created_at: o.createdAt, user_name: o.userName, status: o.status, note: o.note,
       total_cents: o.totalCents, vat_pct: o.vatPct, client: o.client, invoice_number: o.invoiceNumber, invoiced_on: o.invoicedOn,
-      due_on: o.dueOn, paid_on: o.paidOn }, lines, S.settings, null, PDFDocument, { kind, proof });
+      due_on: o.dueOn, paid_on: o.paidOn }, lines, S.settings, null, PDFDocument, { kind, proof, dueCents });
     const chunks = [];
     const name = kind === 'facture' ? o.invoiceNumber : kind === 'livraison' ? `BL-${o.number}` : o.number;
     return { filename: `${name}.pdf`, data: await new Promise((resolve) => {

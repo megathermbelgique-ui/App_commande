@@ -1,5 +1,7 @@
 'use strict';
 const PDFDocument = require('pdfkit');
+const qrcode = require('qrcode-generator');
+const { structuredRef, epcPayload } = require('./payment');
 const { STATUS_LABELS } = require('./db');
 
 const eur = (cents) =>
@@ -23,6 +25,35 @@ function imageBytes(dataUrl) {
   return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)).buffer;
 }
 
+// Logo de la société (PNG ou JPEG enregistré dans les paramètres), en haut à gauche. Renvoie la hauteur occupée.
+function drawLogo(doc, settings, x, y, box = [170, 54]) {
+  const bytes = imageBytes(settings.company_logo);
+  if (!bytes) return 0;
+  try {
+    doc.image(bytes, x, y, { fit: box });
+    return box[1] + 8;
+  } catch {
+    return 0; // image illisible : le document sort sans logo
+  }
+}
+
+// Code QR de virement, dessiné en carrés (net à l'impression). Renvoie false s'il ne peut pas être produit.
+function drawQr(doc, payload, x, y, size) {
+  if (!payload) return false;
+  qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8']; // la norme du QR de virement attend de l'UTF-8
+  const qr = qrcode(0, 'M');
+  qr.addData(payload, 'Byte');
+  qr.make();
+  const n = qr.getModuleCount();
+  const cell = size / (n + 8); // marge blanche de 4 modules autour
+  doc.save().rect(x, y, size, size).fill('#fff').fillColor('#000');
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
+    if (qr.isDark(r, c)) doc.rect(x + (c + 4) * cell, y + (r + 4) * cell, cell + 0.2, cell + 0.2).fill();
+  }
+  doc.restore();
+  return true;
+}
+
 // Écrit un document dans `out` (flux inscriptible).
 //   opts.kind : 'commande' (défaut), 'facture' ou 'livraison' (sans prix, avec la preuve de réception)
 //   opts.proof : preuve de livraison { received_by, signature, created_at, user_name }
@@ -38,11 +69,13 @@ function orderPdf(order, lines, settings, out, Doc = PDFDocument, opts = {}) {
   const R = 555;
 
   // En-tête
-  doc.font('Helvetica-Bold').fontSize(16).text(settings.company_name || '', L, 40);
+  const logoH = drawLogo(doc, settings, L, 36);
+  doc.font('Helvetica-Bold').fontSize(logoH ? 11 : 16).text(settings.company_name || '', L, 40 + logoH, { width: 250 });
   doc.font('Helvetica').fontSize(9).fillColor('#444');
   const company = [settings.company_address, settings.company_vat && 'TVA : ' + settings.company_vat,
     settings.company_phone, settings.company_email].filter(Boolean).join('\n');
-  if (company) doc.text(company, L, 62, { width: 250 });
+  if (company) doc.text(company, L, doc.y + 2, { width: 250 });
+  const headBottom = doc.y;
   doc.fillColor('#000').font('Helvetica-Bold').fontSize(18).text(title, 300, 40, { width: 255, align: 'right' });
   doc.font('Helvetica').fontSize(10);
   const meta = kind === 'facture'
@@ -53,7 +86,7 @@ function orderPdf(order, lines, settings, out, Doc = PDFDocument, opts = {}) {
   for (const m of meta.slice(1)) doc.text(m, { width: 255, align: 'right' });
 
   // Blocs client / livraison
-  const top = 135;
+  const top = Math.max(135, headBottom + 16);
   const box = (x, label, rows) => {
     doc.font('Helvetica-Bold').fontSize(9).fillColor('#666').text(label.toUpperCase(), x, top);
     doc.fillColor('#000').font('Helvetica').fontSize(10);
@@ -190,11 +223,22 @@ function orderPdf(order, lines, settings, out, Doc = PDFDocument, opts = {}) {
   }
   if (kind === 'facture') {
     doc.fillColor('#000').font('Helvetica').fontSize(10);
-    const pay = [`À payer avant le ${frDay(order.due_on)}.`,
-      settings.company_iban && `Compte : ${settings.company_iban}`, `Communication : ${number}`,
-      order.paid_on && `Payée le ${frDay(order.paid_on)}.`].filter(Boolean).join('\n');
-    doc.text(pay, L, y + 6, { width: R - L });
-    y = doc.y + 6;
+    // Paiement : communication structurée propre à la facture, et code QR de virement à scanner.
+    const ref = structuredRef(number);
+    const due = opts.dueCents ?? order.total_cents + Math.round((order.total_cents * order.vat_pct) / 100);
+    y += 8;
+    const qr = !order.paid_on && drawQr(doc, epcPayload({ name: settings.company_name, iban: settings.company_iban, bic: settings.company_bic,
+      amountCents: due, structured: ref?.digits, text: number }), L, y, 92);
+    const tx = qr ? L + 104 : L;
+    doc.fillColor('#000').font('Helvetica-Bold').fontSize(10).text(order.paid_on ? `Payée le ${frDay(order.paid_on)}.` : `À payer avant le ${frDay(order.due_on)} : ${eur(due)}`, tx, y + 2);
+    doc.font('Helvetica').fontSize(10).text([settings.company_iban && `Compte : ${settings.company_iban}` + (settings.company_bic ? `  ·  BIC : ${settings.company_bic}` : ''),
+      settings.company_name && `Bénéficiaire : ${settings.company_name}`].filter(Boolean).join('\n'), tx, doc.y + 3, { width: R - tx });
+    if (ref) {
+      doc.font('Helvetica').text('Communication structurée : ', tx, doc.y + 3, { continued: true }).font('Helvetica-Bold').text(ref.display);
+    }
+    if (qr) doc.font('Helvetica').fontSize(8).fillColor('#666').text("Scannez ce code avec l'application de votre banque : le virement est prérempli.", tx, doc.y + 4, { width: R - tx });
+    doc.fillColor('#000');
+    y = Math.max(doc.y, qr ? y + 92 : 0) + 8;
   }
   if (kind === 'livraison') {
     const p = opts.proof;
@@ -242,6 +286,12 @@ function statementPdf(data, settings, out, Doc = PDFDocument) {
   doc.font('Helvetica').fontSize(11).text(period.charAt(0).toUpperCase() + period.slice(1), 300, y + 19, { width: 255, align: 'right' });
   doc.fontSize(9).fillColor('#666').text(settings.company_name || '', 300, y + 35, { width: 255, align: 'right' });
   y = 100;
+  if (imageBytes(settings.company_logo)) {
+    try {
+      doc.image(imageBytes(settings.company_logo), 425, 96, { fit: [130, 40], align: 'right' });
+      y = 150;
+    } catch {}
+  }
   const room = (h) => {
     if (y + h > 780) {
       doc.addPage();
@@ -307,9 +357,10 @@ function reminderPdf(order, settings, out, Doc = PDFDocument, info = {}) {
   const doc = new Doc({ size: 'A4', margin: 50, info: { Title: `Rappel ${order.invoice_number}` } });
   if (out) doc.pipe(out);
   const c = order.client;
-  doc.font('Helvetica-Bold').fontSize(15).text(settings.company_name || '', 50, 50);
+  const logoH = drawLogo(doc, settings, 50, 40);
+  doc.font('Helvetica-Bold').fontSize(logoH ? 11 : 15).text(settings.company_name || '', 50, 50 + logoH, { width: 250 });
   doc.font('Helvetica').fontSize(9).fillColor('#444').text(
-    [settings.company_address, settings.company_vat && 'TVA : ' + settings.company_vat, settings.company_phone, settings.company_email].filter(Boolean).join('\n'), 50, 72, { width: 250 });
+    [settings.company_address, settings.company_vat && 'TVA : ' + settings.company_vat, settings.company_phone, settings.company_email].filter(Boolean).join('\n'), 50, doc.y + 2, { width: 250 });
   doc.fillColor('#000').fontSize(11).text(
     [c.name, c.accounting_name && `À l'attention de ${c.accounting_name}`, c.hq_address, [c.hq_zip, c.hq_city].filter(Boolean).join(' ')].filter(Boolean).join('\n'), 330, 130, { width: 215 });
   doc.font('Helvetica-Bold').fontSize(14).text(`RAPPEL DE PAIEMENT${info.level > 1 ? ` N° ${info.level}` : ''}`, 50, 230);
@@ -328,9 +379,14 @@ function reminderPdf(order, settings, out, Doc = PDFDocument, info = {}) {
   doc.font('Helvetica-Bold').text(eur(info.dueCents ?? 0), 380, y, { width: 159, align: 'right' });
   doc.font('Helvetica').text(
     `Nous vous remercions de bien vouloir régler ce montant dans les meilleurs délais`
-    + (settings.company_iban ? `, sur le compte ${settings.company_iban}` : '') + `, en mentionnant la communication ${order.invoice_number}.`
+    + (settings.company_iban ? `, sur le compte ${settings.company_iban}` : '') + `, en mentionnant la communication ${structuredRef(order.invoice_number)?.display || order.invoice_number}.`
     + `\n\nSi votre paiement a croisé ce courrier, veuillez ne pas en tenir compte.\n\nVeuillez agréer, Madame, Monsieur, nos salutations distinguées.\n\n${settings.company_name || ''}`,
     50, y + 40, { width: 495 });
+  const qy = doc.y + 18;
+  if (qy < 690 && drawQr(doc, epcPayload({ name: settings.company_name, iban: settings.company_iban, bic: settings.company_bic,
+    amountCents: info.dueCents, structured: structuredRef(order.invoice_number)?.digits, text: order.invoice_number }), 50, qy, 92)) {
+    doc.fontSize(9).fillColor('#666').text("Scannez ce code avec l'application de votre banque : le virement est prérempli.", 154, qy + 36, { width: 300 });
+  }
   doc.end();
   return doc;
 }

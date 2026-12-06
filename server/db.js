@@ -158,6 +158,8 @@ const DEFAULT_SETTINGS = {
   company_phone: '',
   company_email: '',
   company_iban: '',
+  company_bic: '',
+  company_logo: '',
   payment_days: '30',
   invoice_seq: '0',
   credit_seq: '0',

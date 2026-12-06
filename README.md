@@ -103,6 +103,10 @@ Supprimer un délégué conserve ses commandes et ses clients.
   la commande passe en « Livrée ». Signature et photo se consultent dans la commande, et le bon de livraison PDF reprend la signature.
 - **Factures** : « Créer la facture » dans une commande attribue un numéro à la suite et une échéance (délai réglable dans
   Paramètres). L'onglet « Factures et crédit » suit les factures à payer, en retard, payées, et les rappels notés.
+- **Paiement d'une facture** : chaque facture porte une communication structurée belge (`+++123/4567/89012+++`) tirée de son
+  numéro, et un code QR de virement (norme européenne EPC) que le client scanne avec l'application de sa banque : bénéficiaire,
+  compte, montant et communication sont préremplis. Le QR apparaît dès que l'IBAN de la société est saisi dans Paramètres.
+- **Logo** : PNG ou JPEG choisi dans Paramètres, imprimé en haut de tous les documents PDF.
 - **Notes de crédit** : créées depuis une commande facturée (montant HT, motif), numérotées à la suite. Elles diminuent
   l'encours du client et apparaissent sur le relevé du délégué.
 - **Relevés des délégués** : onglet « Relevés délégués ». Pour un mois, un PDF par délégué : son nom, puis client par client
@@ -124,6 +128,8 @@ Supprimer un délégué conserve ses commandes et ses clients.
 - **Rôles** : Administrateur (tous les accès), Bureau (interface PC, uniquement les parties cochées dans sa fiche),
   Délégué et Livreur (application). Les accès à cocher : commandes, factures, chiffres des délégués et statistiques, articles,
   prix d'achat et marges, clients, identifiants, paramètres. Seul un administrateur crée les comptes du bureau et règle leurs accès.
+- **Photo d'un article** : image PNG ou JPEG choisie sur l'ordinateur (réduite automatiquement et enregistrée dans le dossier
+  de données, sous `uploads/`), ou adresse https d'une photo en ligne.
 - **Prix d'achat** : par conditionnement, dans la fiche article ou par Excel (colonne `prix_achat`). Visibles seulement avec
   l'accès « prix d'achat et marges » ; ils ne sont jamais envoyés à l'application des délégués.
 - **Commissions** : un pourcentage par délégué, appliqué à son chiffre facturé net (factures moins notes de crédit).

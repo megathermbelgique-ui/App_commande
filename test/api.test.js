@@ -463,3 +463,49 @@ test('statistiques : chiffre d\'affaires, coût d\'achat, commissions, charges e
   assert.equal(rel.commissionCents, Math.round(rel.totalCents * 0.04));
   assert.equal((await call('admin', 'GET', `/admin/stats?period=${month.slice(0, 4)}`)).data.revenueCents, st.revenueCents);
 });
+
+test('facture : communication structurée, QR de virement, logo ; photo d\'article envoyée', async () => {
+  const { structuredRef, validIban, epcPayload } = require('../server/payment');
+  // clé de contrôle : reste de la division par 97 des 10 premiers chiffres
+  const ref = structuredRef('FAC-2026-00012');
+  assert.equal(ref.digits.slice(0, 10), '2026000012');
+  assert.equal(Number(ref.digits.slice(10)), 2026000012 % 97 || 97);
+  assert.match(ref.display, /^\+\+\+\d{3}\/\d{4}\/\d{5}\+\+\+$/);
+  assert.notEqual(structuredRef('FAC-2026-00013').digits, ref.digits); // propre à chaque facture
+  assert.equal(validIban('BE68 5390 0754 7034'), true);
+  assert.equal(epcPayload({ name: 'X', iban: 'BE68 5390 0754 7035', amountCents: 100 }), null); // IBAN faux : pas de QR
+  assert.deepEqual(epcPayload({ name: 'Ma société', iban: 'be68 5390 0754 7034', amountCents: 149331, structured: ref.digits }).split('\n'),
+    ['BCD', '002', '1', 'SCT', '', 'Ma société', 'BE68539007547034', 'EUR1493.31', '', ref.digits, '']);
+
+  assert.equal((await call('admin', 'PUT', '/admin/settings', { company_iban: 'BE00 1234' })).status, 400);
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
+  assert.equal((await call('admin', 'PUT', '/admin/settings', { company_logo: 'data:text/html;base64,PGI+' })).status, 400);
+  assert.equal((await call('admin', 'PUT', '/admin/settings', { company_iban: 'BE68 5390 0754 7034', company_bic: 'GKCCBEBB', company_logo: png })).status, 200);
+  const o = (await call('admin', 'GET', '/orders')).data.orders.find((x) => x.invoiceNumber);
+  assert.equal(o.structuredRef, structuredRef(o.invoiceNumber).display);
+  const plain = (await call('admin', 'GET', `/admin/orders/${o.id}/invoice.pdf`)).data;
+  assert.equal(plain.subarray(0, 5).toString(), '%PDF-');
+  await call('admin', 'PUT', '/admin/settings', { company_iban: '', company_logo: '' });
+  assert.ok(plain.length > (await call('admin', 'GET', `/admin/orders/${o.id}/invoice.pdf`)).data.length + 500); // QR et logo en plus
+  assert.equal((await call('admin', 'GET', `/orders?q=${o.invoiceNumber.toLowerCase()}`)).data.orders.length, 1); // recherche par n° de facture
+
+  // photo d'article
+  db.uploadDir = require('node:fs').mkdtempSync(require('node:path').join(require('node:os').tmpdir(), 'up-'));
+  const appWithUploads = createApp(db).listen(0);
+  const saved = base;
+  base = `http://localhost:${appWithUploads.address().port}/api`;
+  try {
+    assert.equal((await call('lea', 'POST', '/admin/uploads', { dataUrl: png })).status, 403);
+    assert.equal((await call('admin', 'POST', '/admin/uploads', { dataUrl: 'data:image/png;base64,QUJD' })).status, 400); // pas un vrai PNG
+    const up = await call('admin', 'POST', '/admin/uploads', { dataUrl: png });
+    assert.match(up.data.url, /^\/uploads\/[0-9a-f]{24}\.png$/);
+    const p = (await call('admin', 'GET', '/admin/products/3')).data.product;
+    await call('admin', 'PUT', '/admin/products/3', { ...p, imageUrl: up.data.url });
+    assert.equal((await call('lea', 'GET', '/products/3')).data.product.imageUrl, up.data.url);
+    const img = await fetch(base.replace('/api', '') + up.data.url);
+    assert.equal(img.headers.get('content-type'), 'image/png');
+  } finally {
+    base = saved;
+    appWithUploads.close();
+  }
+});

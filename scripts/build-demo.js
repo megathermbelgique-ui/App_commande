@@ -142,15 +142,19 @@ fs.writeFileSync(path.join(ADM, 'data.json'), JSON.stringify({
   permissions: require('../server/db').PERMISSIONS,
   charges: [{ id: 1, month: first.slice(0, 7), label: 'Loyer', amountCents: 45000 }, { id: 2, month: first.slice(0, 7), label: 'Carburant', amountCents: 18000 }],
   clients: clients.map((c, i) => ({ ...c, delegateId: i < 2 ? 2 : null, discounts: [] })),
-  promos, users, orders, implantations, settings: { ...store.settings(), invoice_seq: '4', credit_seq: '1' },
+  promos, users, orders, implantations, settings: { ...store.settings(), invoice_seq: '4', credit_seq: '1', company_name: 'Ma Société SRL', company_address: "Rue de l'Exemple 1\n4000 Liège",
+    company_iban: 'BE68 5390 0754 7034', company_bic: 'GKCCBEBB' },
 }));
 fs.copyFileSync(path.join(ROOT, 'node_modules/exceljs/dist/exceljs.min.js'), path.join(ADM, 'exceljs.min.js'));
 fs.copyFileSync(path.join(ROOT, 'node_modules/pdfkit/js/pdfkit.standalone.js'), path.join(ADM, 'pdfkit.standalone.js'));
+fs.copyFileSync(path.join(ROOT, 'node_modules/qrcode-generator/dist/qrcode.js'), path.join(ADM, 'qrcode.js'));
+const bare = (f) => read(f).replace(/^'use strict';$/m, '').replace(/^const .*require\(.*$/gm, '').replace(/^module\.exports.*$/m, '');
 const pdfSrc = read('server/pdf.js').replace(/^'use strict';$/m, '').replace(/^const .*require\(.*$/gm, '').replace(/^module\.exports.*$/m, '');
 const admJs = [
   strip(read('public/shared/ui.js')).replace('async function api(', 'async function serverApi('),
   strip(read('public/shared/ean.js')),
   strip(read('server/provinces.js').replace(/^'use strict';$/m, '').replace(/^module\.exports.*$/m, '')),
+  bare('server/payment.js'),
   read('demo/demo-admin-api.js'),
   `const { orderPdf, statementPdf, reminderPdf } = (() => { const STATUS_LABELS = D_STATUS;\n${pdfSrc}\nreturn { orderPdf, statementPdf, reminderPdf }; })();`,
   strip(read('public/admin/admin.js')),

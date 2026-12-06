@@ -129,3 +129,9 @@ tr.removed td:first-child, tr.removed td.num { text-decoration: line-through; }
 .pielegend tr.sum td { border-top: 1px solid var(--line); font-weight: 700; }
 .pie > p { margin-top: 10px; }
 @media (max-width: 520px) { .pies { grid-template-columns: 1fr; } }
+
+.photorow { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+.photorow .grow { flex: 1; min-width: 240px; display: flex; flex-direction: column; gap: 10px; }
+.photopreview { width: 130px; height: 130px; border: 1px solid var(--line); border-radius: 10px; background: #fff; display: grid; place-items: center; overflow: hidden; flex: none; }
+.photopreview.logo { width: 200px; height: 80px; }
+.photopreview img { max-width: 100%; max-height: 100%; object-fit: contain; }

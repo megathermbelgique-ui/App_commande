@@ -12,6 +12,8 @@ const { parseCsv } = require('./csv');
 const { readRows, sendWorkbook, headerKey } = require('./excel');
 const { deliveryProvince } = require('./provinces');
 const mail = require('./mail');
+const fs = require('node:fs');
+const { structuredRef, validIban } = require('./payment');
 
 const ROOT = path.join(__dirname, '..');
 
@@ -31,7 +33,7 @@ const cents = (v) => {
   return Number.isFinite(n) && n >= 0 ? n : 0;
 };
 // Photo d'article : adresse https, ou image du catalogue fourni avec l'application.
-const isImage = (v) => /^https:\/\//.test(v) || /^\/catalog\/[\w.-]+$/.test(v);
+const isImage = (v) => /^https:\/\//.test(v) || /^\/(catalog|uploads)\/[\w.-]+$/.test(v);
 const likeTokens = (query) => normalize(query).split(/\s+/).filter(Boolean).slice(0, 8);
 
 class HttpError extends Error {
@@ -67,6 +69,8 @@ function createApp(store) {
   app.get('/vendor/zxing.min.js', (req, res) =>
     res.sendFile(path.join(ROOT, 'node_modules/@zxing/library/umd/index.min.js'), { maxAge: '30d' })
   );
+  const uploadDir = store.uploadDir || null;
+  if (uploadDir) app.use('/uploads', express.static(uploadDir, { maxAge: '30d' }));
   app.use('/catalog', express.static(path.join(ROOT, 'catalog/img'), { maxAge: '7d' }));
   app.use('/shared', express.static(path.join(ROOT, 'public/shared'), noCache));
   app.use('/admin', express.static(path.join(ROOT, 'public/admin'), noCache));
@@ -337,7 +341,7 @@ function createApp(store) {
     clientId: o.client_id, userName: o.user_name, client: JSON.parse(o.client_snapshot),
     province: deliveryProvince(JSON.parse(o.client_snapshot)),
     totalTtcCents: Math.round(o.total_cents * (1 + o.vat_pct / 100)),
-    invoiceNumber: o.invoice_number, invoicedOn: o.invoiced_on, dueOn: o.due_on, paidOn: o.paid_on,
+    invoiceNumber: o.invoice_number, structuredRef: structuredRef(o.invoice_number)?.display || '', invoicedOn: o.invoiced_on, dueOn: o.due_on, paidOn: o.paid_on,
     late: !!o.invoice_number && !o.paid_on && !!o.due_on && o.due_on < today(),
     reminders: o.reminders, lastReminderOn: o.last_reminder_on, deliveredAt: o.delivered_at, changedAt: o.changed_at,
     removedCount: q('SELECT COUNT(*) AS n FROM order_lines WHERE order_id = ? AND removed = 1').get(o.id).n,
@@ -416,8 +420,8 @@ function createApp(store) {
       args.push(Number(req.query.id));
     }
     for (const t of likeTokens(req.query.q)) {
-      where.push('(lower(number) LIKE ? OR lower(client_snapshot) LIKE ? OR lower(user_name) LIKE ?)');
-      args.push(`%${t}%`, `%${t}%`, `%${t}%`);
+      where.push('(lower(number) LIKE ? OR lower(client_snapshot) LIKE ? OR lower(user_name) LIKE ? OR lower(invoice_number) LIKE ?)');
+      args.push(`%${t}%`, `%${t}%`, `%${t}%`, `%${t}%`);
     }
     return q(
       `SELECT * FROM orders ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id DESC LIMIT 5000`
@@ -496,7 +500,7 @@ function createApp(store) {
   // Chaque partie de l'interface PC demande l'accès correspondant.
   const AREAS = [
     [/^\/orders\/\d+\/(invoice|credit-note|reminder)/, 'factures'], [/^\/credit/, 'factures'], [/^\/orders/, 'commandes'],
-    [/^\/(statements|stats|charges)/, 'chiffres'], [/^\/(products|categories|promos|implantations)/, 'articles'],
+    [/^\/(statements|stats|charges)/, 'chiffres'], [/^\/(products|categories|promos|implantations|uploads)/, 'articles'],
     [/^\/clients/, 'clients'], [/^\/users/, 'identifiants'], [/^\/settings/, 'parametres'],
   ];
   api.use('/admin', user, (req, res, next) => {
@@ -586,7 +590,7 @@ function createApp(store) {
         + `Si votre paiement a croisé ce message, veuillez ne pas en tenir compte.\n\n${s.company_name || ''}`,
       attachments: mail.configured() ? [
         { filename: `rappel-${o.invoice_number}.pdf`, content: await pdfBuffer(() => reminderPdf(order, s, null, undefined, { ...info, level: fresh.reminders })) },
-        { filename: `${o.invoice_number}.pdf`, content: await pdfBuffer(() => orderPdf(order, orderLines(o.id), s, null, undefined, { kind: 'facture' })) },
+        { filename: `${o.invoice_number}.pdf`, content: await pdfBuffer(() => orderPdf(order, orderLines(o.id), s, null, undefined, { kind: 'facture', dueCents: info.dueCents })) },
       ] : undefined,
     });
     return { order: publicOrder(fresh), emailed: sent.sent, reason: sent.reason || '' };
@@ -635,7 +639,7 @@ function createApp(store) {
     if (!o || !o.invoice_number) throw new HttpError(404, 'Facture introuvable.');
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `${req.query.dl ? 'attachment' : 'inline'}; filename="${o.invoice_number}.pdf"`);
-    orderPdf({ ...o, client: JSON.parse(o.client_snapshot) }, orderLines(o.id), store.settings(), res, undefined, { kind: 'facture' });
+    orderPdf({ ...o, client: JSON.parse(o.client_snapshot) }, orderLines(o.id), store.settings(), res, undefined, { kind: 'facture', dueCents: dueInfo(o).dueCents });
   });
   // Note de crédit : diminue une facture (retour, erreur de prix, geste commercial). Numérotée à la suite, non supprimable.
   adm.post('/orders/:id/credit-note', (req, res) => {
@@ -771,7 +775,16 @@ function createApp(store) {
     if (b.reminder_auto !== undefined) next.reminder_auto = b.reminder_auto ? '1' : '0';
     if (b.reminder_days !== undefined) next.reminder_days = String(Math.max(1, Math.floor(Number(b.reminder_days)) || 15));
     if (b.payment_days !== undefined) next.payment_days = String(Math.max(0, Math.floor(Number(b.payment_days)) || 0));
-    for (const k of ['company_name', 'company_address', 'company_vat', 'company_phone', 'company_email', 'company_iban']) {
+    if (b.company_iban && !validIban(b.company_iban)) throw new HttpError(400, "Le numéro de compte IBAN n'est pas valide : vérifiez la saisie.");
+    if (b.company_logo !== undefined) {
+      // Logo : PNG ou JPEG, envoyé par l'écran Paramètres ; chaîne vide pour le retirer.
+      const logo = String(b.company_logo || '');
+      if (logo && (!/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(logo) || logo.length > 700000)) {
+        throw new HttpError(400, 'Logo invalide : image PNG ou JPEG de 500 Ko au plus.');
+      }
+      next.company_logo = logo;
+    }
+    for (const k of ['company_name', 'company_address', 'company_vat', 'company_phone', 'company_email', 'company_iban', 'company_bic']) {
       if (b[k] !== undefined) next[k] = str(b[k]);
     }
     for (const [k, v] of Object.entries(next)) q('INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)').run(k, v);
@@ -969,6 +982,21 @@ function createApp(store) {
   });
 
   adm.get('/products', (req, res) => res.json({ products: listProducts(req, true) }));
+  // Photo d'article envoyée depuis l'ordinateur (PNG ou JPEG) : enregistrée dans le dossier de données.
+  adm.post('/uploads', (req, res) => {
+    const m = /^data:image\/(png|jpeg);base64,([A-Za-z0-9+/=]+)$/.exec(String(req.body?.dataUrl || ''));
+    if (!m) throw new HttpError(400, 'Image invalide : choisissez un fichier PNG ou JPEG.');
+    const bytes = Buffer.from(m[2], 'base64');
+    const png = bytes.subarray(0, 4).toString('hex') === '89504e47';
+    const jpg = bytes.subarray(0, 2).toString('hex') === 'ffd8';
+    if (!(m[1] === 'png' ? png : jpg)) throw new HttpError(400, 'Le fichier ne correspond pas à une image PNG ou JPEG.');
+    if (bytes.length > 4e6) throw new HttpError(400, 'Image trop lourde (4 Mo au plus).');
+    if (!uploadDir) throw new HttpError(400, "L'envoi de photos n'est pas disponible sur ce serveur.");
+    fs.mkdirSync(uploadDir, { recursive: true });
+    const name = `${crypto.randomBytes(12).toString('hex')}.${m[1] === 'png' ? 'png' : 'jpg'}`;
+    fs.writeFileSync(path.join(uploadDir, name), bytes);
+    res.status(201).json({ url: `/uploads/${name}` });
+  });
   // Rupture de stock : pour une durée indéterminée, ou jusqu'à une date de retour.
   adm.post('/products/:id/stock', (req, res) => {
     const back = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.backOn)) ? req.body.backOn : '';
@@ -1283,6 +1311,7 @@ function ensureAdmin(store) {
 if (require.main === module) {
   const dataDir = process.env.DATA_DIR || path.join(ROOT, 'data');
   const store = open(path.join(dataDir, 'commandes.db'));
+  store.uploadDir = path.join(dataDir, 'uploads');
   const created = ensureAdmin(store);
   if (!store.q('SELECT 1 AS x FROM products LIMIT 1').get()) {
     if (process.env.SEED_CATALOG !== '0') {
