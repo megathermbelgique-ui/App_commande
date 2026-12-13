@@ -49,8 +49,14 @@ module.exports = function createPricing(store) {
         promo = true;
       }
     }
-    const netCents = Math.round(unit.price_cents * (1 - pct / 100) * (1 - extraPct / 100));
-    return { baseCents: unit.price_cents, discountPct: pct, promo, extraPct, netCents };
+    let netCents = Math.round(unit.price_cents * (1 - pct / 100) * (1 - extraPct / 100));
+    // Remise maximale de l'article : aucune remise, seule ou cumulée, ne descend le prix sous ce plafond.
+    const max = product.max_discount_pct;
+    if (max != null && netCents < Math.round(unit.price_cents * (1 - max / 100))) {
+      return { baseCents: unit.price_cents, discountPct: max, promo: promo && max > base, extraPct: 0, capped: true,
+        netCents: Math.round(unit.price_cents * (1 - max / 100)) };
+    }
+    return { baseCents: unit.price_cents, discountPct: pct, promo, extraPct, capped: false, netCents };
   }
 
   const UNIT_ORDER = "CASE unit WHEN 'piece' THEN 0 WHEN 'boite' THEN 1 WHEN 'carton' THEN 2 ELSE 3 END";
@@ -102,7 +108,7 @@ module.exports = function createPricing(store) {
   function productDetail(productId, client) {
     const p = q(
       `SELECT p.*, c.name AS category FROM products p LEFT JOIN categories c ON c.id = p.category_id
-       WHERE p.id = ? AND p.active = 1`
+       WHERE p.id = ? AND p.active = 1 AND (c.id IS NULL OR c.active = 1)`
     ).get(productId);
     if (!p) return null;
     const units = unitsOf(p.id);
@@ -122,6 +128,8 @@ module.exports = function createPricing(store) {
       imageUrl: p.image_url,
       clientDiscountPct: client ? clientDiscount(client, p) : 0,
       outOfStock: outOfStock(p),
+      isNew: !!p.is_new,
+      maxDiscountPct: p.max_discount_pct,
       stockBackOn: outOfStock(p) ? p.stock_back_on : '',
       units: units.map((u) => ({
         unit: u.unit,
@@ -197,7 +205,8 @@ module.exports = function createPricing(store) {
     for (const l of Array.isArray(lines) ? lines : []) {
       const qty = Math.floor(Number(l.qty));
       if (!(qty > 0) || qty > 100000) continue;
-      const product = q('SELECT * FROM products WHERE id = ? AND active = 1').get(Number(l.productId));
+      const product = q(`SELECT p.* FROM products p LEFT JOIN categories c ON c.id = p.category_id
+        WHERE p.id = ? AND p.active = 1 AND (c.id IS NULL OR c.active = 1)`).get(Number(l.productId));
       if (!product) continue;
       const unit = q('SELECT * FROM product_units WHERE product_id = ? AND unit = ?').get(
         product.id,

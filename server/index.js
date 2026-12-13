@@ -12,6 +12,7 @@ const { parseCsv } = require('./csv');
 const { readRows, sendWorkbook, headerKey } = require('./excel');
 const { deliveryProvince } = require('./provinces');
 const mail = require('./mail');
+const { TEMPLATE_COLUMNS, expandRows, yes } = require('./import-format');
 const fs = require('node:fs');
 const { structuredRef, validIban } = require('./payment');
 
@@ -222,17 +223,19 @@ function createApp(store) {
   // ---------- Catalogue ----------
   api.get('/categories', user, (req, res) => {
     res.json({
+      // Le bureau voit toutes les catégories ; l'application seulement celles qui sont activées.
       categories: q(
-        `SELECT c.id, c.name, c.sort,
+        `SELECT c.id, c.name, c.sort, c.active,
            (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id AND p.active = 1) AS count
-         FROM categories c ORDER BY c.sort, c.name COLLATE NOCASE`
-      ).all(),
+         FROM categories c ${isStaff(req.user) ? '' : 'WHERE c.active = 1'} ORDER BY c.sort, c.name COLLATE NOCASE`
+      ).all().map((c) => ({ ...c, active: !!c.active })),
     });
   });
 
   function listProducts(req, includeInactive) {
-    const where = includeInactive ? [] : ['p.active = 1'];
+    const where = includeInactive ? [] : ['p.active = 1', '(c.id IS NULL OR c.active = 1)'];
     const args = [];
+    if (req.query.new) where.push('p.is_new = 1');
     if (req.query.category) {
       where.push('p.category_id = ?');
       args.push(Number(req.query.category));
@@ -249,7 +252,7 @@ function createApp(store) {
          (SELECT unit FROM product_units u WHERE u.product_id = p.id
             ORDER BY CASE unit WHEN 'piece' THEN 0 ELSE 1 END, qty LIMIT 1) AS unit,
          (SELECT COUNT(*) FROM product_units u WHERE u.product_id = p.id) AS unitCount,
-         (p.stock_out = 1 AND (p.stock_back_on = '' OR p.stock_back_on >= date('now'))) AS outOfStock, p.stock_back_on AS stockBackOn
+         (p.stock_out = 1 AND (p.stock_back_on = '' OR p.stock_back_on >= date('now'))) AS outOfStock, p.stock_back_on AS stockBackOn, p.is_new AS isNew
        FROM products p LEFT JOIN categories c ON c.id = p.category_id
        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
        ORDER BY p.name COLLATE NOCASE LIMIT 300`
@@ -277,6 +280,50 @@ function createApp(store) {
       || q("SELECT id FROM products WHERE code = ? AND code != '' AND active = 1").get(code);
     if (!row) throw new HttpError(404, `Aucun article pour le code ${code}.`);
     res.json({ product: pricing.productDetail(row.id, optionalClient(req)), unit });
+  });
+
+  // Recommandations pour un client : ce qu'il commande d'habitude et qui n'est pas dans le panier,
+  // complété au besoin par les articles les plus commandés par les autres clients.
+  api.get('/clients/:id/recommendations', seller, (req, res) => {
+    const client = loadClient(req, req.params.id);
+    const exclude = new Set(String(req.query.exclude || '').split(',').map(Number).filter(Boolean));
+    const usable = (id) => {
+      if (exclude.has(id)) return null;
+      const p = q(`SELECT p.id, p.ref, p.code, p.name, p.image_url AS imageUrl, p.stock_out, p.stock_back_on FROM products p
+        LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = ? AND p.active = 1 AND (c.id IS NULL OR c.active = 1)`).get(id);
+      if (!p || pricing.outOfStock(p)) return null;
+      const u = q(`SELECT unit, price_cents FROM product_units WHERE product_id = ? ORDER BY CASE unit WHEN 'piece' THEN 0 ELSE 1 END, qty LIMIT 1`).get(id);
+      if (!u) return null;
+      exclude.add(id);
+      return { id: p.id, ref: p.ref, code: p.code, name: p.name, imageUrl: p.imageUrl, priceCents: u.price_cents, unit: u.unit,
+        unitCount: q('SELECT COUNT(*) AS n FROM product_units WHERE product_id = ?').get(id).n };
+    };
+    const out = [];
+    const day = (iso) => iso.slice(0, 10).split('-').reverse().join('/');
+    for (const r of q(`SELECT l.product_id AS id, COUNT(DISTINCT l.order_id) AS n, MAX(o.created_at) AS last FROM order_lines l
+        JOIN orders o ON o.id = l.order_id WHERE o.client_id = ? AND o.status != 'annulee' AND l.removed = 0 AND l.product_id IS NOT NULL
+        GROUP BY l.product_id ORDER BY n DESC, last DESC LIMIT 40`).all(client.id)) {
+      if (out.length >= 6) break;
+      const p = usable(r.id);
+      if (p) out.push({ ...p, reason: `Déjà commandé ${r.n} fois · dernière fois le ${day(r.last)}` });
+    }
+    if (out.length < 6) {
+      for (const r of q(`SELECT l.product_id AS id, COUNT(DISTINCT o.client_id) AS n FROM order_lines l JOIN orders o ON o.id = l.order_id
+          WHERE o.status != 'annulee' AND l.removed = 0 AND l.product_id IS NOT NULL AND o.client_id != ?
+          GROUP BY l.product_id ORDER BY n DESC, COUNT(*) DESC LIMIT 40`).all(client.id)) {
+        if (out.length >= 6) break;
+        const p = usable(r.id);
+        if (p) out.push({ ...p, reason: r.n > 1 ? `Commandé par ${r.n} autres clients` : 'Commandé par un autre client' });
+      }
+    }
+    res.json({ recommendations: out });
+  });
+
+  // Actualités de l'application : « Prochainement » et « Informations » (les nouveautés sont des articles marqués « nouveau »).
+  const publicPost = (p) => ({ id: p.id, kind: p.kind, title: p.title, body: p.body, imageUrl: p.image_url, date: p.date, active: !!p.active });
+  api.get('/posts', user, (req, res) => {
+    const kind = req.query.kind === 'information' ? 'information' : 'prochainement';
+    res.json({ posts: q(`SELECT * FROM posts WHERE kind = ? AND active = 1 ORDER BY CASE WHEN date = '' THEN created_at ELSE date END ${kind === 'information' ? 'DESC' : 'ASC'}, id DESC`).all(kind).map(publicPost) });
   });
 
   api.get('/promos', user, (req, res) => {
@@ -500,7 +547,7 @@ function createApp(store) {
   // Chaque partie de l'interface PC demande l'accès correspondant.
   const AREAS = [
     [/^\/orders\/\d+\/(invoice|credit-note|reminder)/, 'factures'], [/^\/credit/, 'factures'], [/^\/orders/, 'commandes'],
-    [/^\/(statements|stats|charges)/, 'chiffres'], [/^\/(products|categories|promos|implantations|uploads)/, 'articles'],
+    [/^\/(statements|stats|charges)/, 'chiffres'], [/^\/(products|categories|promos|implantations|uploads|posts)/, 'articles'],
     [/^\/clients/, 'clients'], [/^\/users/, 'identifiants'], [/^\/settings/, 'parametres'],
   ];
   api.use('/admin', user, (req, res, next) => {
@@ -802,7 +849,7 @@ function createApp(store) {
     const name = str(req.body?.name, 100);
     if (!name) throw new HttpError(400, 'Nom obligatoire.');
     const id = Number(req.params.id);
-    q('UPDATE categories SET name = ?, sort = ? WHERE id = ?').run(name, Number(req.body?.sort) || 0, id);
+    q('UPDATE categories SET name = ?, sort = ?, active = ? WHERE id = ?').run(name, Number(req.body?.sort) || 0, req.body?.active === false ? 0 : 1, id);
     for (const p of q('SELECT id FROM products WHERE category_id = ?').all(id)) store.refreshProductSearch(p.id);
     res.json({ ok: true });
   });
@@ -823,7 +870,7 @@ function createApp(store) {
     try { specs = JSON.parse(p.specs); } catch {}
     return {
       id: p.id, ref: p.ref, code: p.code, name: p.name, categoryId: p.category_id, description: p.description, specs,
-      imageUrl: p.image_url, active: !!p.active, stockOut: !!p.stock_out, stockBackOn: p.stock_back_on,
+      imageUrl: p.image_url, active: !!p.active, stockOut: !!p.stock_out, stockBackOn: p.stock_back_on, isNew: !!p.is_new, maxDiscountPct: p.max_discount_pct,
       units: q('SELECT unit, qty, price_cents AS priceCents, ean, cost_cents AS costCents FROM product_units WHERE product_id = ?').all(id)
         .map(({ costCents, ...u }) => (withCost ? { ...u, costCents } : u)),
     };
@@ -851,25 +898,51 @@ function createApp(store) {
   const decimal = (v) => Number(String(v).replace(/[^0-9,.-]/g, '').replace(',', '.'));
 
   // Export Excel des articles : même format que l'import, pour compléter prix et codes-barres.
+  // Modèle et export Excel des articles : une ligne par article, mêmes colonnes que l'import.
+  const sheetColumns = (withCost) => TEMPLATE_COLUMNS.filter(([k]) => withCost || k !== 'prix_achat_piece')
+    .map(([key, width]) => ({ header: key, key, width,
+      text: /^(ref|code|ean_|promo_debut|promo_fin|nouveau|rupture)/.test(key), money: /^prix_/.test(key) }));
+  const helpSheet = (withCost) => ({ name: 'Explications', columns: [{ header: 'Colonne', key: 'c', width: 20 }, { header: 'À quoi elle sert', key: 'd', width: 120 }],
+    rows: [...TEMPLATE_COLUMNS.filter(([k]) => withCost || k !== 'prix_achat_piece').map(([c, , d]) => ({ c, d })),
+      { c: '', d: '' },
+      { c: 'À savoir', d: 'Seule la colonne ref est obligatoire. Une cellule vide ne modifie pas ce qui est déjà enregistré.' },
+      { c: '', d: 'Une ligne par article. Les colonnes peuvent être dans un autre ordre ; celles que vous n\'utilisez pas peuvent être supprimées.' },
+      { c: '', d: 'Les nombres s\'écrivent avec une virgule ou un point (3,90 ou 3.90). Les remises en pourcentage sans le signe % (5 pour 5 %).' }] });
+  adm.get('/products/template', async (req, res) => {
+    const withCost = can(req.user, 'achats');
+    await sendWorkbook(res, 'modele-articles.xlsx', [{ name: 'Articles', columns: sheetColumns(withCost), rows: [
+      { ref: 'EXEMPLE-001', code: '012345', nom: 'Tournevis plat 5,5 x 100 mm', categorie: 'Tournevis', description: 'Lame chrome-vanadium, manche bi-matière.',
+        caracteristiques: 'Empreinte: Plate 5,5 mm | Longueur: 100 mm', photo: '', prix_piece: 3.9, ean_piece: '5200000000011',
+        qte_boite: 10, remise_boite: 5, ean_boite: '5200000000028', qte_carton: 60, remise_carton: 10, ean_carton: '5200000000035',
+        qte_palette: 1200, prix_palette: 3978, ean_palette: '5200000000042', remise_max: 30, promo_remise: 15, promo_qte_min: 20,
+        promo_debut: '2027-01-01', promo_fin: '2027-01-31', nouveau: 'oui', rupture: 'non', prix_achat_piece: 2.4 },
+      { ref: 'EXEMPLE-002', nom: 'Perceuse-visseuse 20 V', categorie: 'Outillage sans fil', prix_piece: 89, ean_piece: '5200000000059',
+        qte_carton: 4, prix_carton: 331, remise_max: 25, nouveau: 'non', prix_achat_piece: 55 },
+    ] }, helpSheet(withCost)]);
+  });
   adm.get('/products/export', async (req, res) => {
-    const rows = [];
-    const products = q(
-      `SELECT p.id, p.ref, p.code, p.name, c.name AS category FROM products p
-       LEFT JOIN categories c ON c.id = p.category_id WHERE p.active = 1 ORDER BY c.sort, c.name, p.ref`
-    ).all();
-    for (const p of products) {
-      const base = { ref: p.ref, code: p.code, nom: p.name, categorie: p.category || '' };
-      const units = q('SELECT * FROM product_units WHERE product_id = ? ORDER BY qty').all(p.id);
-      if (!units.length) rows.push({ ...base, unite: 'piece', qte: 1, prix: null, ean: '' });
-      for (const u of units) rows.push({ ...base, unite: u.unit, qte: u.qty, prix: u.price_cents / 100, ean: u.ean, prix_achat: u.cost_cents == null ? null : u.cost_cents / 100 });
-    }
-    await sendWorkbook(res, 'articles.xlsx', [{ name: 'Articles', rows, columns: [
-      { header: 'ref', key: 'ref', width: 20, text: true }, { header: 'code', key: 'code', width: 10, text: true },
-      { header: 'nom', key: 'nom', width: 55 }, { header: 'categorie', key: 'categorie', width: 30 },
-      { header: 'unite', key: 'unite', width: 10 }, { header: 'qte', key: 'qte', width: 8 },
-      { header: 'prix', key: 'prix', width: 12, money: true }, { header: 'ean', key: 'ean', width: 18, text: true },
-      ...(can(req.user, 'achats') ? [{ header: 'prix_achat', key: 'prix_achat', width: 12, money: true }] : []),
-    ] }]);
+    const withCost = can(req.user, 'achats');
+    const rows = q(
+      `SELECT p.*, c.name AS category FROM products p LEFT JOIN categories c ON c.id = p.category_id
+       WHERE p.active = 1 ORDER BY c.sort, c.name, p.ref`
+    ).all().map((p) => {
+      const units = Object.fromEntries(q('SELECT * FROM product_units WHERE product_id = ?').all(p.id).map((u) => [u.unit, u]));
+      let specs = [];
+      try { specs = JSON.parse(p.specs); } catch {}
+      const promo = q("SELECT * FROM promos WHERE product_id = ? AND title = ? AND active = 1").get(p.id, `Promo ${p.ref}`);
+      const row = { ref: p.ref, code: p.code, nom: p.name, categorie: p.category || '', description: p.description,
+        caracteristiques: specs.map(([k, v]) => (v ? `${k}: ${v}` : k)).join(' | '), photo: /^https:/.test(p.image_url) ? p.image_url : '',
+        prix_piece: units.piece ? units.piece.price_cents / 100 : null, ean_piece: units.piece?.ean || '',
+        remise_max: p.max_discount_pct, nouveau: p.is_new ? 'oui' : 'non', rupture: pricing.outOfStock(p) ? 'oui' : 'non',
+        promo_remise: promo?.discount_pct ?? null, promo_qte_min: promo?.min_qty ?? null, promo_debut: promo?.starts_on || '', promo_fin: promo?.ends_on || '',
+        prix_achat_piece: units.piece?.cost_cents == null ? null : units.piece.cost_cents / 100 };
+      for (const u of ['boite', 'carton', 'palette']) {
+        if (!units[u]) continue;
+        Object.assign(row, { [`qte_${u}`]: units[u].qty, [`prix_${u}`]: units[u].price_cents / 100, [`ean_${u}`]: units[u].ean });
+      }
+      return row;
+    });
+    await sendWorkbook(res, 'articles.xlsx', [{ name: 'Articles', rows, columns: sheetColumns(withCost) }, helpSheet(withCost)]);
   });
 
   // Export Excel des commandes (filtres de la liste, ou une seule commande avec ?id=).
@@ -1047,6 +1120,8 @@ function createApp(store) {
       writeUnits(id, b.units, can(req.user, 'achats'));
       const back = /^\d{4}-\d{2}-\d{2}$/.test(String(b.stockBackOn)) ? b.stockBackOn : '';
       if (b.stockOut !== undefined) q('UPDATE products SET stock_out = ?, stock_back_on = ? WHERE id = ?').run(b.stockOut ? 1 : 0, b.stockOut ? back : '', id);
+      if (b.isNew !== undefined) q('UPDATE products SET is_new = ? WHERE id = ?').run(b.isNew ? 1 : 0, id);
+      if (b.maxDiscountPct !== undefined) q('UPDATE products SET max_discount_pct = ? WHERE id = ?').run(b.maxDiscountPct === null || b.maxDiscountPct === '' ? null : pct(b.maxDiscountPct), id);
       store.refreshProductSearch(id);
       return adminProduct(id, can(req.user, 'achats'));
     });
@@ -1059,7 +1134,7 @@ function createApp(store) {
 
   // Import Excel ou CSV : une ligne par (article, conditionnement).
   adm.post('/products/import', async (req, res) => {
-    const rows = await uploadedRows(req);
+    const rows = expandRows(await uploadedRows(req));
     // Import « dans une catégorie » : tous les articles du fichier y sont rangés, quelle que soit leur colonne catégorie.
     const forced = req.body?.categoryId ? q('SELECT id FROM categories WHERE id = ?').get(Number(req.body.categoryId)) : null;
     if (req.body?.categoryId && !forced) throw new HttpError(400, 'Catégorie introuvable.');
@@ -1068,11 +1143,12 @@ function createApp(store) {
       return { '': 'piece', piece: 'piece', pc: 'piece', pce: 'piece', boite: 'boite', carton: 'carton', palette: 'palette' }[n];
     };
     const result = tx(() => {
-      let created = 0, updated = 0, noPrice = 0;
+      let created = 0, updated = 0, noPrice = 0, promos = 0;
       const errors = [];
       const touched = new Set();
       rows.forEach((r, i) => {
-        const line = i + 2;
+        const line = r._line || i + 2;
+        if (r._error) return errors.push(`Ligne ${line} : ${r._error}`);
         const ref = str(col(r, 'ref', 'reference'), 60);
         let code = str(col(r, 'code', 'code_article'), 40);
         if (/^\d{1,5}$/.test(code)) code = code.padStart(6, '0'); // Excel retire les zéros de tête
@@ -1106,6 +1182,24 @@ function createApp(store) {
           );
           updated++;
         }
+        if (!touched.has(p.id)) {
+          // Colonnes par article du modèle : remise maximale, nouveauté, rupture, promo.
+          if ((r.remise_max ?? '') !== '') q('UPDATE products SET max_discount_pct = ? WHERE id = ?').run(pct(decimal(r.remise_max)), p.id);
+          const fresh = yes(r.nouveau ?? '');
+          if (fresh !== null) q('UPDATE products SET is_new = ? WHERE id = ?').run(fresh ? 1 : 0, p.id);
+          const out = yes(r.rupture ?? '');
+          if (out !== null) q("UPDATE products SET stock_out = ?, stock_back_on = '' WHERE id = ?").run(out ? 1 : 0, p.id);
+          if ((r.promo_remise ?? '') !== '') {
+            const title = `Promo ${ref}`;
+            const rate = pct(decimal(r.promo_remise));
+            const date = (v) => (/^\d{4}-\d{2}-\d{2}/.test(String(v || '')) ? String(v).slice(0, 10) : '');
+            const old = q('SELECT id FROM promos WHERE product_id = ? AND title = ?').get(p.id, title);
+            const vals = [Math.max(1, Math.floor(decimal(r.promo_qte_min ?? '')) || 1), rate, date(r.promo_debut), date(r.promo_fin), rate > 0 ? 1 : 0];
+            if (old) q('UPDATE promos SET min_qty = ?, discount_pct = ?, starts_on = ?, ends_on = ?, active = ? WHERE id = ?').run(...vals, old.id);
+            else if (rate > 0) q('INSERT INTO promos(title, product_id, min_qty, discount_pct, starts_on, ends_on, active) VALUES (?, ?, ?, ?, ?, ?, ?)').run(title, p.id, ...vals);
+            promos++;
+          }
+        }
         touched.add(p.id);
         const priceTxt = col(r, 'prix', 'prix_ht');
         if (priceTxt === '') return void noPrice++; // ligne sans prix : fiche mise à jour, pas de tarif
@@ -1132,9 +1226,30 @@ function createApp(store) {
         }
       });
       for (const id of touched) store.refreshProductSearch(id);
-      return { created, updated, noPrice, errors };
+      return { created, updated, noPrice, promos, errors };
     });
     res.json(result);
+  });
+
+  // Actualités
+  adm.get('/posts', (req, res) => res.json({ posts: q('SELECT * FROM posts ORDER BY kind, id DESC').all().map(publicPost) }));
+  function savePost(req, id) {
+    const b = req.body || {};
+    const title = str(b.title, 200);
+    if (!title) throw new HttpError(400, 'Titre obligatoire.');
+    const vals = [b.kind === 'information' ? 'information' : 'prochainement', title, str(b.body, 5000), isImage(str(b.imageUrl)) ? str(b.imageUrl) : '',
+      /^\d{4}-\d{2}-\d{2}$/.test(String(b.date)) ? b.date : '', b.active === false ? 0 : 1];
+    if (id) {
+      if (!q('UPDATE posts SET kind = ?, title = ?, body = ?, image_url = ?, date = ?, active = ? WHERE id = ?').run(...vals, id).changes) throw new HttpError(404, 'Introuvable.');
+      return id;
+    }
+    return q('INSERT INTO posts(kind, title, body, image_url, date, active) VALUES (?, ?, ?, ?, ?, ?)').run(...vals).lastInsertRowid;
+  }
+  adm.post('/posts', (req, res) => res.status(201).json({ id: savePost(req, null) }));
+  adm.put('/posts/:id', (req, res) => res.json({ id: savePost(req, Number(req.params.id)) }));
+  adm.delete('/posts/:id', (req, res) => {
+    q('DELETE FROM posts WHERE id = ?').run(Number(req.params.id));
+    res.json({ ok: true });
   });
 
   // Implantations

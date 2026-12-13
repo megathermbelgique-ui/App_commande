@@ -212,6 +212,19 @@ function open(file) {
   addColumn('order_lines', 'cost_cents', 'INTEGER');
   addColumn('order_lines', 'removed', 'INTEGER NOT NULL DEFAULT 0');         // article retiré de la commande
   addColumn('order_lines', 'removed_reason', "TEXT NOT NULL DEFAULT ''");
+  addColumn('products', 'max_discount_pct', 'REAL');                         // remise maximale autorisée (vide = pas de plafond)
+  addColumn('products', 'is_new', 'INTEGER NOT NULL DEFAULT 0');             // affiché dans « Nouveautés »
+  addColumn('categories', 'active', 'INTEGER NOT NULL DEFAULT 1');           // catégorie visible dans l'application
+  db.exec(`CREATE TABLE IF NOT EXISTS posts (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,                   -- 'prochainement' ou 'information'
+    title TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    image_url TEXT NOT NULL DEFAULT '',
+    date TEXT NOT NULL DEFAULT '',        -- date annoncée (prochainement) ou date de l'information
+    active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`);
   db.exec(`CREATE TABLE IF NOT EXISTS charges (
     id INTEGER PRIMARY KEY,
     month TEXT NOT NULL,                  -- AAAA-MM

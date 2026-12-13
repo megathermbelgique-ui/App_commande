@@ -166,10 +166,11 @@ test('Excel : export des commandes, import des prix et des clients', async () =>
   // Tarif : on reprend l'export, on change un prix, on ajoute un code-barres, on réimporte.
   const articles = await load('/admin/products/export');
   const ws = articles.getWorksheet('Articles');
+  const colOf = (name) => ws.getRow(1).values.indexOf(name);
   let row;
-  ws.eachRow((r) => { if (r.getCell(1).value === 'DEMO-003' && r.getCell(5).value === 'piece') row = r; });
-  row.getCell(7).value = 5.25;
-  row.getCell(8).value = 5200000000998; // saisi comme un nombre dans Excel
+  ws.eachRow((r) => { if (r.getCell(1).value === 'DEMO-003') row = r; });
+  row.getCell(colOf('prix_piece')).value = 5.25;
+  row.getCell(colOf('ean_piece')).value = 5200000000998; // saisi comme un nombre dans Excel
   const xlsx = Buffer.from(await articles.xlsx.writeBuffer()).toString('base64');
   const imp = await call('admin', 'POST', '/admin/products/import', { xlsx });
   assert.equal(imp.status, 200);
@@ -508,4 +509,70 @@ test('facture : communication structurée, QR de virement, logo ; photo d\'artic
     base = saved;
     appWithUploads.close();
   }
+});
+
+test('modèle Excel : une ligne par article, remises par conditionnement, remise maximale, promo, nouveauté', async () => {
+  const ExcelJS = require('exceljs');
+  const tpl = await call('admin', 'GET', '/admin/products/template');
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(tpl.data);
+  const head = wb.getWorksheet('Articles').getRow(1).values.slice(1);
+  for (const c of ['ref', 'ean_piece', 'qte_carton', 'remise_palette', 'remise_max', 'promo_remise', 'photo', 'nouveau']) assert.ok(head.includes(c), c);
+  assert.ok(wb.getWorksheet('Explications').rowCount > 20);
+
+  const csv = 'ref;nom;categorie;prix_piece;ean_piece;qte_boite;remise_boite;ean_boite;qte_palette;prix_palette;remise_max;promo_remise;promo_qte_min;nouveau\n'
+    + 'TPL-1;Clé plate 10 mm;Clés modèle;10;5200000001001;10;5;5200000001018;500;4000;20;40;10;oui\n'
+    + 'TPL-2;Clé plate 12 mm;Clés modèle;12;;6;;;;;;;;non\n'       // boîte sans prix : ignorée sans erreur
+    + 'TPL-3;Clé plate 14 mm;Clés modèle;;;8;10;;;;;;;\n';           // remise sans prix à la pièce : refusée
+  const r = (await call('admin', 'POST', '/admin/products/import', { csv })).data;
+  assert.equal(r.created, 2); // la ligne en erreur ne crée rien
+  assert.equal(r.errors.length, 1);
+  assert.match(r.errors[0], /Ligne 4 : remise_boite demande un prix_piece/);
+  const id = (await call('admin', 'GET', '/admin/products?q=TPL-1')).data.products[0].id;
+  const p = (await call('lea', 'GET', `/products/${id}`)).data.product;
+  assert.deepEqual(p.units.map((u) => [u.unit, u.qty, u.baseCents]), [['piece', 1, 1000], ['boite', 10, 9500], ['palette', 500, 400000]]);
+  assert.equal(p.units[1].saving.label, '-5 %');
+  assert.equal(p.isNew, true);
+  assert.equal((await call('lea', 'GET', '/scan/5200000001018')).data.unit, 'boite');
+  assert.deepEqual((await call('lea', 'GET', '/products?new=1')).data.products.map((x) => x.ref), ['TPL-1']);
+  // promo -40 % dès 10 pièces, mais remise maximale de l'article 20 % : le prix s'arrête au plafond
+  const quote = (await call('lea', 'POST', '/quote', { clientId: 4, lines: [{ productId: id, unit: 'piece', qty: 10 }] })).data.lines[0];
+  assert.deepEqual([quote.netCents, quote.discountPct, quote.capped], [800, 20, true]);
+  // le fichier exporté se réimporte tel quel
+  const again = (await call('admin', 'POST', '/admin/products/import', { xlsx: (await call('admin', 'GET', '/admin/products/export')).data.toString('base64') })).data;
+  assert.deepEqual(again.errors, []);
+  assert.equal((await call('lea', 'GET', `/products/${id}`)).data.product.units[1].baseCents, 9500);
+});
+
+test('catégorie désactivée : ses articles disparaissent de l\'application', async () => {
+  const cats = (await call('admin', 'GET', '/categories')).data.categories;
+  const cat = cats.find((c) => c.name === 'Clés modèle');
+  const id = (await call('admin', 'GET', '/admin/products?q=TPL-2')).data.products[0].id;
+  await call('admin', 'PUT', `/admin/categories/${cat.id}`, { name: cat.name, sort: cat.sort, active: false });
+  assert.equal((await call('lea', 'GET', '/categories')).data.categories.some((c) => c.id === cat.id), false);
+  assert.equal((await call('admin', 'GET', '/categories')).data.categories.find((c) => c.id === cat.id).active, false);
+  assert.equal((await call('lea', 'GET', '/products?q=TPL-2')).data.products.length, 0);
+  assert.equal((await call('lea', 'GET', `/products/${id}`)).status, 404);
+  assert.equal((await call('lea', 'POST', '/quote', { clientId: 4, lines: [{ productId: id, unit: 'piece', qty: 1 }] })).data.lines.length, 0);
+  await call('admin', 'PUT', `/admin/categories/${cat.id}`, { name: cat.name, sort: cat.sort, active: true });
+  assert.equal((await call('lea', 'GET', '/products?q=TPL-2')).data.products.length, 1);
+});
+
+test('recommandations pour un client et actualités', async () => {
+  const rec = (await call('lea', 'GET', '/clients/4/recommendations')).data.recommendations;
+  assert.ok(rec.length > 0 && rec.length <= 6);
+  assert.match(rec[0].reason, /Déjà commandé \d+ fois/);          // d'abord ses propres habitudes
+  assert.ok(rec.some((x) => /autres? clients?/.test(x.reason)));  // complété par les achats des autres
+  const first = rec[0].id;
+  const without = (await call('lea', 'GET', `/clients/4/recommendations?exclude=${first}`)).data.recommendations;
+  assert.equal(without.some((x) => x.id === first), false);      // déjà dans le panier : plus proposé
+  assert.equal((await call('luc', 'GET', '/clients/4/recommendations')).status, 403);
+
+  assert.equal((await call('lea', 'POST', '/admin/posts', { kind: 'information', title: 'x' })).status, 403);
+  await call('admin', 'POST', '/admin/posts', { kind: 'information', title: 'Fermeture annuelle', body: 'Du 24/12 au 02/01.', date: '2026-12-20' });
+  await call('admin', 'POST', '/admin/posts', { kind: 'prochainement', title: 'Nouvelle gamme 40 V', date: '2027-03-01' });
+  const hidden = (await call('admin', 'POST', '/admin/posts', { kind: 'prochainement', title: 'Brouillon', active: false })).data.id;
+  assert.deepEqual((await call('lea', 'GET', '/posts?kind=information')).data.posts.map((x) => x.title), ['Fermeture annuelle']);
+  assert.deepEqual((await call('lea', 'GET', '/posts?kind=prochainement')).data.posts.map((x) => x.title), ['Nouvelle gamme 40 V']);
+  assert.equal((await call('admin', 'DELETE', `/admin/posts/${hidden}`)).status, 200);
 });
