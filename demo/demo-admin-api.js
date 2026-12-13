@@ -4,7 +4,7 @@ const dNorm = (s) => String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g, '').to
 const dErr = (status, message) => Object.assign(new Error(message), { status });
 const D_UNITS = { piece: 'Pièce', boite: 'Boîte', carton: 'Carton', palette: 'Palette' };
 const D_STATUS = { recue: 'Reçue', preparation: 'En préparation', expediee: 'Expédiée', livree: 'Livrée', annulee: 'Annulée' };
-const D_KEY = 'demo-admin:v6';
+const D_KEY = 'demo-admin:v7';
 let dState = null;
 let dUser = null;
 try { dUser = JSON.parse(sessionStorage.getItem(D_KEY + ':user')); } catch {}
@@ -235,12 +235,12 @@ async function api(path, { method = 'GET', body } = {}) {
   // Catégories
   if (route === '/categories') {
     return { categories: [...S.categories].sort((a, b) => a.sort - b.sort || a.name.localeCompare(b.name, 'fr'))
-      .map((c) => ({ ...c, count: S.products.filter((p) => p.categoryId === c.id && p.active !== false).length })) };
+      .map((c) => ({ ...c, active: c.active !== false, count: S.products.filter((p) => p.categoryId === c.id && p.active !== false).length })) };
   }
   if (route === '/admin/categories' && method === 'POST') {
     const name = String(body.name || '').trim();
     if (!name) throw dErr(400, 'Nom obligatoire.');
-    const c = { id: dNext(S.categories), name, sort: Number(body.sort) || 0 };
+    const c = { id: dNext(S.categories), name, sort: Number(body.sort) || 0, active: true };
     S.categories.push(c);
     return done({ id: c.id });
   }
@@ -251,7 +251,7 @@ async function api(path, { method = 'GET', body } = {}) {
       S.categories.splice(S.categories.indexOf(c), 1);
     } else {
       if (!String(body.name || '').trim()) throw dErr(400, 'Nom obligatoire.');
-      c.name = body.name.trim(); c.sort = Number(body.sort) || 0;
+      c.name = body.name.trim(); c.sort = Number(body.sort) || 0; c.active = body.active !== false;
     }
     return done({ ok: true });
   }
@@ -276,7 +276,8 @@ async function api(path, { method = 'GET', body } = {}) {
     dSaveUnits(p, body.units);
     Object.assign(p, { ref, name, code: String(body.code || '').trim(), categoryId: body.categoryId ? Number(body.categoryId) : null,
       description: String(body.description || ''), specs: body.specs || [], imageUrl: String(body.imageUrl || ''), active: body.active !== false,
-      stockOut: !!body.stockOut, stockBackOn: body.stockOut ? body.stockBackOn || '' : '' });
+      stockOut: !!body.stockOut, stockBackOn: body.stockOut ? body.stockBackOn || '' : '', isNew: !!body.isNew,
+      maxDiscountPct: body.maxDiscountPct === null || body.maxDiscountPct === '' || body.maxDiscountPct === undefined ? null : Number(body.maxDiscountPct) });
     if (!m) S.products.push(p);
     return done({ product: p });
   }
@@ -341,6 +342,19 @@ async function api(path, { method = 'GET', body } = {}) {
     return done({ id: x.id });
   }
 
+  // Actualités
+  if (route === '/admin/posts' && method === 'GET') return { posts: [...S.posts].sort((a, b) => b.id - a.id) };
+  if (route === '/admin/posts' && method === 'POST' || (m = route.match(/^\/admin\/posts\/(\d+)$/))) {
+    if (method === 'DELETE') { S.posts = S.posts.filter((x) => x.id !== Number(m[1])); return done({ ok: true }); }
+    const x = m ? dFind(S.posts, m[1], 'Actualité') : { id: dNext(S.posts) };
+    if (!String(body.title || '').trim()) throw dErr(400, 'Titre obligatoire.');
+    Object.assign(x, { kind: body.kind === 'information' ? 'information' : 'prochainement', title: body.title.trim(), body: String(body.body || ''),
+      imageUrl: String(body.imageUrl || ''), date: body.date || '', active: body.active !== false });
+    if (!m) S.posts.push(x);
+    return done({ id: x.id });
+  }
+  if (route === '/products') return { products: S.products.filter((p) => p.isNew && p.active !== false).map((p) => ({ id: p.id, ref: p.ref, name: p.name })) };
+
   // Promos
   if (route === '/admin/promos' && method === 'GET') return { promos: [...S.promos].sort((a, b) => b.id - a.id).map(dPromoOut) };
   if (route === '/admin/promos' && method === 'POST' || (m = route.match(/^\/admin\/promos\/(\d+)$/))) {
@@ -398,7 +412,7 @@ async function api(path, { method = 'GET', body } = {}) {
   // Imports Excel / CSV
   if (route === '/admin/products/import' || route === '/admin/clients/import') {
     const rows = await dRows(body);
-    return done(route.includes('products') ? dImportProducts(rows, Number(body.categoryId) || null) : dImportClients(rows));
+    return done(route.includes('products') ? dImportProducts(expandRows(rows), Number(body.categoryId) || null) : dImportClients(rows));
   }
   throw dErr(404, 'Introuvable.');
 }
@@ -451,6 +465,8 @@ function dImportProducts(rows, forcedCategory) {
   const errors = [];
   const touched = new Set();
   rows.forEach((r, i) => {
+    if (r._line) i = r._line - 2;
+    if (r._error) return errors.push(`Ligne ${i + 2} : ${r._error}`);
     const ref = (r.ref || r.reference || '').trim();
     if (!ref) return errors.push(`Ligne ${i + 2} : référence manquante.`);
     const unit = { '': 'piece', piece: 'piece', boite: 'boite', carton: 'carton', palette: 'palette' }[dNorm(r.unite).replace(/s$/, '')];
@@ -464,6 +480,19 @@ function dImportProducts(rows, forcedCategory) {
     } else if (!touched.has(p.id)) {
       if (r.nom) p.name = r.nom;
       updated++;
+    }
+    if (!touched.has(p.id)) {
+      if ((r.remise_max ?? '') !== '') p.maxDiscountPct = dNum(r.remise_max);
+      if (yes(r.nouveau ?? '') !== null) p.isNew = yes(r.nouveau);
+      if (yes(r.rupture ?? '') !== null) Object.assign(p, { stockOut: yes(r.rupture), stockBackOn: '' });
+      if ((r.promo_remise ?? '') !== '') {
+        const title = `Promo ${ref}`;
+        const rate = dNum(r.promo_remise) || 0;
+        const old = dState.promos.find((x) => x.productId === p.id && x.title === title);
+        const vals = { minQty: Math.max(1, Math.floor(dNum(r.promo_qte_min ?? '')) || 1), discountPct: rate, startsOn: String(r.promo_debut || '').slice(0, 10), endsOn: String(r.promo_fin || '').slice(0, 10), active: rate > 0 };
+        if (old) Object.assign(old, vals);
+        else if (rate > 0) dState.promos.push({ id: dNext(dState.promos), title, description: '', productId: p.id, ...vals });
+      }
     }
     touched.add(p.id);
     if (forcedCategory) p.categoryId = forcedCategory;
@@ -572,15 +601,31 @@ async function dExport(url) {
       doc.on('end', () => resolve(new Blob(chunks, { type: 'application/pdf' })));
     }) };
   }
-  if (route === '/admin/products/export') {
-    const rows = [];
-    for (const p of S.products.filter((x) => x.active !== false)) {
-      const base = [p.ref, p.code, p.name, dCat(p.categoryId)];
-      if (!p.units.length) rows.push([...base, 'piece', 1, null, '']);
-      for (const u of p.units) rows.push([...base, u.unit, u.qty, u.priceCents / 100, u.ean]);
+  if (route === '/admin/products/export' || route === '/admin/products/template') {
+    const cols = TEMPLATE_COLUMNS.map(([k, w]) => [k, w, /^(ref|code|ean_|promo_debut|promo_fin|nouveau|rupture)/.test(k) ? T : /^prix_/.test(k) ? M : undefined]);
+    const line = (o) => TEMPLATE_COLUMNS.map(([k]) => o[k] ?? null);
+    const help = ['Explications', [['Colonne', 20], ['À quoi elle sert', 120]], TEMPLATE_COLUMNS.map(([c, , d]) => [c, d])];
+    if (route.endsWith('template')) {
+      return { filename: 'modele-articles.xlsx', data: await dWorkbook([['Articles', cols, [
+        line({ ref: 'EXEMPLE-001', code: '012345', nom: 'Tournevis plat 5,5 x 100 mm', categorie: 'Tournevis', description: 'Lame chrome-vanadium, manche bi-matière.',
+          caracteristiques: 'Empreinte: Plate 5,5 mm | Longueur: 100 mm', prix_piece: 3.9, ean_piece: '5200000000011', qte_boite: 10, remise_boite: 5, ean_boite: '5200000000028',
+          qte_carton: 60, remise_carton: 10, ean_carton: '5200000000035', qte_palette: 1200, prix_palette: 3978, ean_palette: '5200000000042', remise_max: 30,
+          promo_remise: 15, promo_qte_min: 20, promo_debut: '2027-01-01', promo_fin: '2027-01-31', nouveau: 'oui', rupture: 'non', prix_achat_piece: 2.4 }),
+        line({ ref: 'EXEMPLE-002', nom: 'Perceuse-visseuse 20 V', categorie: 'Outillage sans fil', prix_piece: 89, ean_piece: '5200000000059', qte_carton: 4, prix_carton: 331,
+          remise_max: 25, nouveau: 'non', prix_achat_piece: 55 })]], help]) };
     }
-    return { filename: 'articles.xlsx', data: await dWorkbook([['Articles',
-      [['ref', 20, T], ['code', 10, T], ['nom', 55], ['categorie', 30], ['unite', 10], ['qte', 8], ['prix', 12, M], ['ean', 18, T]], rows]]) };
+    const rows = S.products.filter((x) => x.active !== false).map((p) => {
+      const u = Object.fromEntries(p.units.map((x) => [x.unit, x]));
+      const promo = S.promos.find((x) => x.productId === p.id && x.title === `Promo ${p.ref}` && x.active !== false);
+      const o = { ref: p.ref, code: p.code, nom: p.name, categorie: dCat(p.categoryId), description: p.description,
+        caracteristiques: (p.specs || []).map(([k, v]) => (v ? `${k}: ${v}` : k)).join(' | '), photo: /^https:/.test(p.imageUrl || '') ? p.imageUrl : '',
+        prix_piece: u.piece ? u.piece.priceCents / 100 : null, ean_piece: u.piece?.ean || '', remise_max: p.maxDiscountPct ?? null,
+        nouveau: p.isNew ? 'oui' : 'non', rupture: p.stockOut ? 'oui' : 'non', promo_remise: promo?.discountPct ?? null, promo_qte_min: promo?.minQty ?? null,
+        promo_debut: promo?.startsOn || '', promo_fin: promo?.endsOn || '', prix_achat_piece: u.piece?.costCents == null ? null : u.piece.costCents / 100 };
+      for (const k of ['boite', 'carton', 'palette']) if (u[k]) Object.assign(o, { [`qte_${k}`]: u[k].qty, [`prix_${k}`]: u[k].priceCents / 100, [`ean_${k}`]: u[k].ean });
+      return line(o);
+    });
+    return { filename: 'articles.xlsx', data: await dWorkbook([['Articles', cols, rows], help]) };
   }
   if (route === '/admin/clients/export') {
     return { filename: 'clients.xlsx', data: await dWorkbook([['Clients',

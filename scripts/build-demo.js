@@ -20,9 +20,16 @@ const { q } = store;
 // Démonstration : prix d'achat fictifs sur les articles de démonstration, et un article en rupture.
 q('UPDATE product_units SET cost_cents = CAST(ROUND(price_cents * 0.62) AS INTEGER)').run();
 q("UPDATE products SET stock_out = 1 WHERE ref = 'DEMO-012'").run();
+q("UPDATE products SET is_new = 1 WHERE ref IN ('DEMO-020', 'DEMO-023', 'DEMO-029')").run();
+q("UPDATE products SET max_discount_pct = 30 WHERE ref = 'DEMO-020'").run();
+const posts = [
+  { id: 1, kind: 'information', title: 'Fermeture annuelle', body: 'Nos bureaux sont fermés du 24 décembre au 2 janvier.\nLes commandes reçues seront traitées à la reprise.', imageUrl: '', date: new Date().toISOString().slice(0, 10), active: true },
+  { id: 2, kind: 'information', title: 'Nouveau franco', body: 'Le franco passe à 500 € HT pour tous les clients.', imageUrl: '', date: new Date(Date.now() - 20 * 86400e3).toISOString().slice(0, 10), active: true },
+  { id: 3, kind: 'prochainement', title: 'Nouvelle gamme 40 V', body: 'Tondeuse, taille-haie et souffleur sur la même batterie.', imageUrl: '', date: new Date(Date.now() + 75 * 86400e3).toISOString().slice(0, 10), active: true },
+];
 const products = q('SELECT * FROM products WHERE active = 1 ORDER BY id').all().map((p) => ({
   id: p.id, ref: p.ref, code: p.code, name: p.name, categoryId: p.category_id, description: p.description,
-  specs: JSON.parse(p.specs), imageUrl: p.image_url, stockOut: !!p.stock_out, stockBackOn: p.stock_back_on,
+  specs: JSON.parse(p.specs), imageUrl: p.image_url, stockOut: !!p.stock_out, stockBackOn: p.stock_back_on, isNew: !!p.is_new, maxDiscountPct: p.max_discount_pct,
   units: q('SELECT unit, qty, price_cents AS priceCents, ean FROM product_units WHERE product_id = ? ORDER BY qty').all(p.id),
 }));
 const clients = q('SELECT * FROM clients ORDER BY id').all().map((c) => {
@@ -55,7 +62,7 @@ for (let i = 0, n = 0; i < files.length; i += 60, n++) {
   fs.writeFileSync(path.join(OUT, `img-${n}.json`), JSON.stringify(pack));
 }
 fs.writeFileSync(path.join(OUT, 'data.json'), JSON.stringify({
-  categories: q('SELECT id, name, sort FROM categories ORDER BY sort, name').all(), products, clients, promos, scans, imageChunk, implantations,
+  categories: q('SELECT id, name, sort FROM categories ORDER BY sort, name').all().map((c) => ({ ...c, active: true })), products, clients, promos, scans, imageChunk, implantations, posts,
 }));
 
 const strip = (src) => src.replace(/^import .*$/gm, '').replace(/^export /gm, '');
@@ -132,17 +139,18 @@ Object.assign(orders[3], { invoicedOn: first, dueOn: due(first), paidOn: first,
 users.push({ id: 4, username: 'luc', name: 'Luc Livreur', role: 'livreur', active: true });
 // La démonstration mobile reçoit les commandes à livrer, pour l'écran du livreur.
 const mobile = JSON.parse(fs.readFileSync(path.join(OUT, 'data.json'), 'utf8'));
+mobile.history = orders.map((o) => ({ clientId: o.clientId, createdAt: o.createdAt, productIds: o.lines.map((l) => l.productId) }));
 mobile.deliveries = orders.filter((o) => ['preparation', 'expediee'].includes(o.status))
   .map((o) => ({ ...o, lines: o.lines.map(({ costCents, ...l }) => l) }));
 fs.writeFileSync(path.join(OUT, 'data.json'), JSON.stringify(mobile));
 fs.writeFileSync(path.join(ADM, 'data.json'), JSON.stringify({
-  categories: q('SELECT id, name, sort FROM categories ORDER BY sort, name').all(),
+  categories: q('SELECT id, name, sort FROM categories ORDER BY sort, name').all().map((c) => ({ ...c, active: true })),
   products: products.map((p) => ({ ...p, active: true,
     units: p.units.map((u) => ({ ...u, costCents: q('SELECT cost_cents AS c FROM product_units WHERE product_id = ? AND unit = ?').get(p.id, u.unit).c })) })),
   permissions: require('../server/db').PERMISSIONS,
   charges: [{ id: 1, month: first.slice(0, 7), label: 'Loyer', amountCents: 45000 }, { id: 2, month: first.slice(0, 7), label: 'Carburant', amountCents: 18000 }],
   clients: clients.map((c, i) => ({ ...c, delegateId: i < 2 ? 2 : null, discounts: [] })),
-  promos, users, orders, implantations, settings: { ...store.settings(), invoice_seq: '4', credit_seq: '1', company_name: 'Ma Société SRL', company_address: "Rue de l'Exemple 1\n4000 Liège",
+  promos, users, orders, implantations, posts, settings: { ...store.settings(), invoice_seq: '4', credit_seq: '1', company_name: 'Ma Société SRL', company_address: "Rue de l'Exemple 1\n4000 Liège",
     company_iban: 'BE68 5390 0754 7034', company_bic: 'GKCCBEBB' },
 }));
 fs.copyFileSync(path.join(ROOT, 'node_modules/exceljs/dist/exceljs.min.js'), path.join(ADM, 'exceljs.min.js'));
@@ -155,6 +163,8 @@ const admJs = [
   strip(read('public/shared/ean.js')),
   strip(read('server/provinces.js').replace(/^'use strict';$/m, '').replace(/^module\.exports.*$/m, '')),
   bare('server/payment.js'),
+  // dans sa propre portée : il déclare des noms (UNITS…) que l'interface utilise aussi
+  `const { TEMPLATE_COLUMNS, expandRows, yes } = (() => {\n${bare('server/import-format.js')}\nreturn { TEMPLATE_COLUMNS, expandRows, yes }; })();`,
   read('demo/demo-admin-api.js'),
   `const { orderPdf, statementPdf, reminderPdf } = (() => { const STATUS_LABELS = D_STATUS;\n${pdfSrc}\nreturn { orderPdf, statementPdf, reminderPdf }; })();`,
   strip(read('public/admin/admin.js')),

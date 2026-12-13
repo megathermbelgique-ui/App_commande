@@ -22,6 +22,8 @@ async function demoReady() {
   }
   demoMem.clients = demoLoad('clients', null) || d.clients;
   d.deliveries = d.deliveries || [];
+  d.history = d.history || [];
+  d.posts = d.posts || [];
   window.__DEMO__.scans = d.scans;
   return (demoData = d);
 }
@@ -31,7 +33,12 @@ function demoPrice(p, u, client, pieces, extraPct = 0) {
   let pct = client ? client.discountPct || 0 : 0;
   let promo = false;
   for (const x of demoPromos(p.id)) if (pieces >= x.minQty && x.discountPct > pct) { pct = x.discountPct; promo = true; }
-  return { baseCents: u.priceCents, discountPct: pct, promo, extraPct, netCents: Math.round(u.priceCents * (1 - pct / 100) * (1 - extraPct / 100)) };
+  const net = Math.round(u.priceCents * (1 - pct / 100) * (1 - extraPct / 100));
+  const max = p.maxDiscountPct;
+  if (max != null && net < Math.round(u.priceCents * (1 - max / 100))) {
+    return { baseCents: u.priceCents, discountPct: max, promo, extraPct: 0, capped: true, netCents: Math.round(u.priceCents * (1 - max / 100)) };
+  }
+  return { baseCents: u.priceCents, discountPct: pct, promo, extraPct, capped: false, netCents: net };
 }
 const demoEuros = (cents) => (cents / 100).toFixed(2).replace('.', ',') + ' €';
 // Mêmes règles que le serveur : avantage d'un conditionnement, conseil au délégué, crédit.
@@ -78,7 +85,7 @@ function demoDetail(p, client) {
     id: p.id, ref: p.ref, code: p.code, name: p.name, categoryId: p.categoryId,
     category: demoData.categories.find((c) => c.id === p.categoryId)?.name || '', description: p.description,
     specs: p.specs, imageUrl: p.imageUrl, clientDiscountPct: client ? client.discountPct || 0 : 0,
-    outOfStock: !!p.stockOut, stockBackOn: p.stockOut ? p.stockBackOn || '' : '',
+    outOfStock: !!p.stockOut, stockBackOn: p.stockOut ? p.stockBackOn || '' : '', isNew: !!p.isNew,
     units: p.units.map((u) => ({ unit: u.unit, label: DEMO_UNITS[u.unit], qty: u.qty, ean: u.ean, saving: demoSaving(u, p.units[0]), ...demoPrice(p, u, client, u.qty) })),
     promos: demoPromos(p.id),
   };
@@ -134,16 +141,16 @@ async function api(path, { method = 'GET', body } = {}) {
   if (route === '/logout') { demoMem.user = null; demoSave('user', null); return { ok: true }; }
   if (route === '/settings') return { francoCents: DEMO_FRANCO, francoBlocking: true, vatPct: 21 };
   if (route === '/categories') {
-    return { categories: demoData.categories.map((c) => ({ ...c, count: demoData.products.filter((p) => p.categoryId === c.id).length })) };
+    return { categories: demoData.categories.filter((c) => c.active !== false).map((c) => ({ ...c, count: demoData.products.filter((p) => p.categoryId === c.id).length })) };
   }
   if (route === '/products') {
     const t = demoTokens(query.get('q'));
     const cat = Number(query.get('category')) || null;
-    const list = demoData.products.filter((p) => (!cat || p.categoryId === cat) && t.every((x) => p.search.includes(x)))
+    const list = demoData.products.filter((p) => (!cat || p.categoryId === cat) && (!query.get('new') || p.isNew) && t.every((x) => p.search.includes(x)))
       .sort((a, b) => a.name.localeCompare(b.name, 'fr')).slice(0, 300);
     return { products: list.map((p) => ({ id: p.id, ref: p.ref, code: p.code, name: p.name, imageUrl: p.imageUrl, categoryId: p.categoryId,
       priceCents: p.units.length ? p.units[0].priceCents : null, unit: p.units[0]?.unit || null, unitCount: p.units.length,
-      outOfStock: !!p.stockOut, stockBackOn: p.stockBackOn || '' })) };
+      outOfStock: !!p.stockOut, stockBackOn: p.stockBackOn || '', isNew: !!p.isNew })) };
   }
   if ((m = route.match(/^\/products\/(\d+)$/))) {
     const p = demoData.byId.get(Number(m[1]));
@@ -157,6 +164,31 @@ async function api(path, { method = 'GET', body } = {}) {
     p ||= demoData.products.find((x) => x.ref.toLowerCase() === code.toLowerCase() || (x.code && x.code === code));
     if (!p) throw demoErr(404, `Aucun article pour le code ${code}.`);
     return { product: demoDetail(p, client), unit };
+  }
+  if (route === '/posts') {
+    const kind = query.get('kind') === 'information' ? 'information' : 'prochainement';
+    return { posts: demoData.posts.filter((x) => x.kind === kind && x.active).sort((a, b) => (kind === 'information' ? b.date.localeCompare(a.date) : a.date.localeCompare(b.date))) };
+  }
+  // Recommandations : habitudes du client (commandes d'exemple + celles passées dans la démo), puis achats des autres clients.
+  if ((m = route.match(/^\/clients\/(\d+)\/recommendations$/))) {
+    const id = Number(m[1]);
+    const exclude = new Set(String(query.get('exclude') || '').split(',').map(Number).filter(Boolean));
+    const all = [...demoData.history, ...demoMem.orders.map((o) => ({ clientId: o.clientId, createdAt: o.createdAt, productIds: o.lines.map((l) => l.productId) }))];
+    const count = (orders) => {
+      const n = new Map();
+      for (const o of orders) for (const pid of new Set(o.productIds)) n.set(pid, { n: (n.get(pid)?.n || 0) + 1, last: o.createdAt > (n.get(pid)?.last || '') ? o.createdAt : n.get(pid).last });
+      return [...n].sort((a, b) => b[1].n - a[1].n || b[1].last.localeCompare(a[1].last));
+    };
+    const out = [];
+    const take = (pid, reason) => {
+      const p = demoData.byId.get(pid);
+      if (out.length >= 6 || exclude.has(pid) || !p || p.stockOut || !p.units.length) return;
+      exclude.add(pid);
+      out.push({ id: p.id, ref: p.ref, code: p.code, name: p.name, imageUrl: p.imageUrl, priceCents: p.units[0].priceCents, unit: p.units[0].unit, unitCount: p.units.length, reason });
+    };
+    for (const [pid, v] of count(all.filter((o) => o.clientId === id))) take(pid, `Déjà commandé ${v.n} fois · dernière fois le ${v.last.slice(0, 10).split('-').reverse().join('/')}`);
+    for (const [pid, v] of count(all.filter((o) => o.clientId !== id))) take(pid, v.n > 1 ? `Commandé par ${v.n} autres clients` : 'Commandé par un autre client');
+    return { recommendations: out };
   }
   if (route === '/promos') {
     return { promos: demoData.promos.map((x) => ({ ...x, ref: demoData.byId.get(x.productId).ref, productName: demoData.byId.get(x.productId).name })) };

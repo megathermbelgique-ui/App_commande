@@ -68,14 +68,18 @@ Le dossier de données (`/data` dans Docker) doit être **persistant** : il cont
 
 Tout passe par des fichiers Excel `.xlsx` (le CSV reste accepté à l'import). La première ligne contient les noms de colonnes.
 
-**Prix et codes-barres** — onglet « Articles et prix » :
+**Articles** — onglet « Articles et prix » :
 
-1. **Exporter en Excel** : tous les articles, une ligne par conditionnement.
-2. Remplir les colonnes `prix` (HT, pour le conditionnement entier) et `ean` (code-barres).
-   Pour ajouter une boîte, un carton ou une palette, dupliquer la ligne et changer `unite` (`piece`, `boite`, `carton`, `palette`) et `qte`.
-3. **Importer un fichier Excel** : les articles existants (même `ref`) sont mis à jour ; une ligne sans prix est ignorée sans erreur.
+1. **Modèle Excel** : télécharge `modele-articles.xlsx` (aussi fourni dans `docs/`), avec deux exemples et une feuille « Explications ».
+2. Une ligne par article : fiche (ref, code, nom, categorie, description, caracteristiques, photo), pièce (`prix_piece`,
+   `ean_piece`), puis pour la boîte, le carton et la palette la quantité (`qte_boite`…), le prix (`prix_boite`) **ou** la remise
+   en % par rapport à la pièce (`remise_boite`), et le code-barres (`ean_boite`).
+3. Colonnes par article : `remise_max` (plafond de remise), promo (`promo_remise`, `promo_qte_min`, `promo_debut`, `promo_fin`),
+   `nouveau`, `rupture`, `prix_achat_piece`.
+4. **Importer un fichier Excel** : seule `ref` est obligatoire ; une cellule vide ne modifie rien.
+   **Exporter en Excel** donne les articles actuels dans ce même format.
 
-Le bouton « Format du fichier » décrit les autres colonnes (description, caractéristiques, photo).
+L'ancien format « une ligne par conditionnement » (colonnes `unite`, `qte`, `prix`, `ean`) reste accepté.
 
 **Clients** — onglet « Clients et remises » : export et import avec les colonnes `numero`, `nom`, `tva`, `adresse_siege`,
 `cp_siege`, `localite_siege`, `adresse_livraison`, `cp_livraison`, `localite_livraison`, `horaires`, `telephone`, `email`,
@@ -122,6 +126,16 @@ Supprimer un délégué conserve ses commandes et ses clients.
 - **Retirer un article d'une commande** : dans une commande pas encore facturée, « Retirer (rupture) » avec un motif. L'article
   n'est ni livré, ni facturé, ni mis en reliquat ; le total est recalculé, le délégué le voit dans l'application, et le client
   est prévenu par e-mail si l'envoi est configuré.
+
+## Catalogue dans l'application
+
+- **Catégories** : chacune s'active ou se désactive dans l'onglet « Catégories » ; désactivée, elle disparaît de l'application
+  avec ses articles. Un double-clic sur une ligne ouvre ses articles dans « Articles et prix ».
+- **Remise maximale** : plafond par article ; aucune remise, seule ou cumulée, ne descend le prix en dessous.
+- **Recommandations** : sur l'écran de scan et dans le panier, les articles que le client commande d'habitude et qui ne sont pas
+  dans le panier, complétés par les plus commandés chez les autres clients.
+- **Nouveautés, Prochainement, Informations** : trois onglets de l'application. Les nouveautés sont les articles cochés
+  « Nouveauté » ; les deux autres se rédigent dans l'onglet « Actualités » de l'interface PC.
 
 ## Rôles, prix d'achat et statistiques
 
