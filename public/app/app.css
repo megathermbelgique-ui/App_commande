@@ -302,3 +302,17 @@ em.save { display: block; font-size: .85rem; }
 .stockout { color: var(--err); font-weight: 600; }
 .chip.stock { align-self: center; margin-right: 12px; }
 .card.blocked p small { display: block; }
+
+/* Recommandations, nouveautés, actualités */
+.reco-strip { flex: none; display: flex; gap: 8px; align-items: center; overflow-x: auto; padding: 8px 10px; background: var(--ink); -webkit-overflow-scrolling: touch; }
+.reco-strip > span { color: var(--accent); font-weight: 700; font-size: .8rem; flex: none; }
+.reco-chip { flex: none; max-width: 210px; background: #ffffff1a; color: #fff; border-radius: 10px; padding: 7px 10px; }
+.reco-chip b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .9rem; }
+.reco-chip small { color: #c2c8d0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .75rem; }
+.card.reco { padding: 12px 0 0; }
+.card.reco h3 { padding: 0 14px; }
+.card.reco .rows { border: 0; border-top: 1px solid var(--line); border-radius: 0; }
+.chip.new { background: #dbe9ff; color: #1c4f9c; display: inline-block; margin-top: 3px; }
+.post small { margin-bottom: 2px; }
+.post h2 { margin: 0 0 6px; }
+.postimg { width: 100%; max-height: 240px; object-fit: contain; border-radius: 10px; margin-bottom: 10px; background: var(--bg); }

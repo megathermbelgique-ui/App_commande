@@ -545,12 +545,13 @@ test('modèle Excel : une ligne par article, remises par conditionnement, remise
 });
 
 test('catégorie désactivée : ses articles disparaissent de l\'application', async () => {
-  const cats = (await call('admin', 'GET', '/categories')).data.categories;
+  const cats = (await call('admin', 'GET', '/categories?all=1')).data.categories;
   const cat = cats.find((c) => c.name === 'Clés modèle');
   const id = (await call('admin', 'GET', '/admin/products?q=TPL-2')).data.products[0].id;
   await call('admin', 'PUT', `/admin/categories/${cat.id}`, { name: cat.name, sort: cat.sort, active: false });
   assert.equal((await call('lea', 'GET', '/categories')).data.categories.some((c) => c.id === cat.id), false);
-  assert.equal((await call('admin', 'GET', '/categories')).data.categories.find((c) => c.id === cat.id).active, false);
+  assert.equal((await call('admin', 'GET', '/categories')).data.categories.some((c) => c.id === cat.id), false); // même pour un administrateur dans l'application
+  assert.equal((await call('admin', 'GET', '/categories?all=1')).data.categories.find((c) => c.id === cat.id).active, false);
   assert.equal((await call('lea', 'GET', '/products?q=TPL-2')).data.products.length, 0);
   assert.equal((await call('lea', 'GET', `/products/${id}`)).status, 404);
   assert.equal((await call('lea', 'POST', '/quote', { clientId: 4, lines: [{ productId: id, unit: 'piece', qty: 1 }] })).data.lines.length, 0);

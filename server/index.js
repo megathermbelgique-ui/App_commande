@@ -223,11 +223,11 @@ function createApp(store) {
   // ---------- Catalogue ----------
   api.get('/categories', user, (req, res) => {
     res.json({
-      // Le bureau voit toutes les catégories ; l'application seulement celles qui sont activées.
+      // L'interface PC demande toutes les catégories (?all=1) ; l'application ne reçoit que celles qui sont activées.
       categories: q(
         `SELECT c.id, c.name, c.sort, c.active,
            (SELECT COUNT(*) FROM products p WHERE p.category_id = c.id AND p.active = 1) AS count
-         FROM categories c ${isStaff(req.user) ? '' : 'WHERE c.active = 1'} ORDER BY c.sort, c.name COLLATE NOCASE`
+         FROM categories c ${isStaff(req.user) && req.query.all ? '' : 'WHERE c.active = 1'} ORDER BY c.sort, c.name COLLATE NOCASE`
       ).all().map((c) => ({ ...c, active: !!c.active })),
     });
   });

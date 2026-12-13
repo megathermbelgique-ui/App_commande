@@ -154,6 +154,7 @@ const TABS = {
   clients: ['Clients et remises', clientsTab, 'clients'],
   promos: ['Promos', promosTab, 'articles'],
   implantations: ['Implantations', implantationsTab, 'articles'],
+  actualites: ['Actualités', postsTab, 'articles'],
   utilisateurs: ['Identifiants', usersTab, 'identifiants'],
   parametres: ['Paramètres', settingsTab, 'parametres'],
 };
@@ -534,11 +535,11 @@ async function invoicesTab() {
 const productFilter = { q: '', category: '' };
 async function productsTab() {
   const [{ products }, { categories }] = await Promise.all([
-    api('/admin/products?' + new URLSearchParams(productFilter)), api('/categories')]);
+    api('/admin/products?' + new URLSearchParams(productFilter)), api('/categories?all=1')]);
   const search = h('input', { type: 'search', placeholder: 'Référence, nom, code-barres…', value: productFilter.q,
     onchange: () => { productFilter.q = search.value; reload(); } });
   const file = importInput('/admin/products/import', (r) => [
-    `${r.created} article(s) créé(s), ${r.updated} mis à jour.`,
+    `${r.created} article(s) créé(s), ${r.updated} mis à jour.`, r.promos ? ` ${r.promos} promo(s) mise(s) à jour.` : '',
     r.noPrice ? ` ${r.noPrice} ligne(s) sans prix : fiche conservée, pas de tarif.` : '']);
   main.replaceChildren(
     h('div', { class: 'toolbar' }, h('h2', {}, 'Articles et prix'), search,
@@ -546,6 +547,7 @@ async function productsTab() {
         { onchange: (e) => { productFilter.category = e.target.value; reload(); } }),
       file,
       h('button', { class: 'btn', onclick: importHelp }, 'Format du fichier'),
+      fileLink('btn', '/api/admin/products/template', 'Modèle Excel'),
       fileLink('btn', '/api/admin/products/export', 'Exporter en Excel'),
       h('button', { class: 'btn', onclick: () => file.click() }, 'Importer un fichier Excel'),
       h('button', { class: 'btn primary', onclick: () => productModal(null, categories) }, 'Nouvel article')),
@@ -585,22 +587,20 @@ function importInput(url, summary, extra = {}) {
 }
 
 function importHelp() {
-  const sample = 'ref;code;nom;categorie;description;unite;qte;prix;ean;caracteristiques\n' +
-    'ABC123;012345;Tournevis plat 5,5 x 100;Tournevis;Lame Cr-V;piece;1;3,90;5200000000011;Empreinte: Plate | Longueur: 100 mm\n' +
-    'ABC123;;;;;boite;10;37,00;5200000000028;\n' +
-    'ABC123;;;;;carton;60;210,00;5200000000035;\n';
   modal('Format du fichier (Excel ou CSV)', [
-    h('p', {}, 'Fichier Excel (.xlsx) ou CSV, première ligne = noms des colonnes. Une ligne par article et par conditionnement. ',
-      'Un article déjà existant (même référence) est mis à jour ; ses prix sont remplacés par ceux du fichier. ',
-      'Le plus simple : « Exporter en Excel », compléter les colonnes prix et ean, puis réimporter le fichier.'),
+    h('p', {}, 'Le plus simple : téléchargez le ', h('b', {}, 'Modèle Excel'), ' (deux exemples et une feuille « Explications »), remplissez-le, puis « Importer un fichier Excel ». ',
+      '« Exporter en Excel » donne vos articles actuels dans ce même format, prêt à être corrigé et réimporté.'),
+    h('p', {}, h('b', {}, 'Une ligne par article. '), 'Seule la colonne ', h('b', {}, 'ref'), ' est obligatoire ; une cellule vide ne modifie pas ce qui est déjà enregistré.'),
     h('ul', {},
-      h('li', {}, h('b', {}, 'ref'), ' (obligatoire), ', h('b', {}, 'code'), ' (code article du fournisseur), ', h('b', {}, 'nom'), ' (obligatoire pour un nouvel article), ', h('b', {}, 'categorie'), ', ', h('b', {}, 'description')),
-      h('li', {}, h('b', {}, 'unite'), ' : piece, boite, carton ou palette — ', h('b', {}, 'qte'), ' : nombre de pièces dans ce conditionnement'),
-      h('li', {}, h('b', {}, 'prix'), ' : prix HT du conditionnement entier — ', h('b', {}, 'ean'), ' : code-barres de ce conditionnement'),
-      h('li', {}, h('b', {}, 'caracteristiques'), ' : « Nom: valeur | Nom: valeur » — ', h('b', {}, 'image'), ' : adresse https d\'une photo')),
-    h('pre', {}, sample),
-    h('p', { class: 'muted' }, 'Exemple (les mêmes colonnes dans Excel) :'),
-  ]);
+      h('li', {}, h('b', {}, 'Fiche'), ' : ref, code, nom, categorie, description, caracteristiques, photo (adresse https)'),
+      h('li', {}, h('b', {}, 'Pièce'), ' : prix_piece, ean_piece'),
+      h('li', {}, h('b', {}, 'Boîte, carton, palette'), ' : qte_boite, puis prix_boite ', h('i', {}, 'ou'), ' remise_boite (en % du prix à la pièce), ean_boite — de même pour carton et palette'),
+      h('li', {}, h('b', {}, 'Remise maximale'), ' : remise_max, le plafond de remise de l\'article'),
+      h('li', {}, h('b', {}, 'Promo'), ' : promo_remise, promo_qte_min, promo_debut, promo_fin'),
+      h('li', {}, h('b', {}, 'État'), ' : nouveau (oui/non), rupture (oui/non)'),
+      can('achats') ? h('li', {}, h('b', {}, "Prix d'achat"), ' : prix_achat_piece') : null),
+    h('p', { class: 'muted' }, "L'ancien format « une ligne par conditionnement » (colonnes unite, qte, prix, ean) reste accepté. Un fichier CSV avec ces mêmes noms de colonnes fonctionne aussi."),
+  ], { extra: [fileLink('btn primary', '/api/admin/products/template', 'Télécharger le modèle Excel')] });
 }
 
 async function productModal(id, categories) {
@@ -668,6 +668,8 @@ async function productModal(id, categories) {
   drawSaves();
   drawMargins();
   const stockOut = check('En rupture de stock (ne peut plus être commandé)', p.stockOut);
+  const isNew = check('Nouveauté (apparaît dans l\'onglet « Nouveautés » de l\'application)', p.isNew);
+  const maxDisc = text(p.maxDiscountPct != null ? String(p.maxDiscountPct).replace('.', ',') : '', { inputmode: 'decimal', placeholder: 'Pas de plafond' });
   const stockBack = h('input', { type: 'date', value: p.stockBackOn || '' });
   const barcodes = h('div', { class: 'barcodes' });
   const drawBarcodes = () => barcodes.replaceChildren(...rows.filter((r) => r.on.checked).map((r) => {
@@ -696,6 +698,10 @@ async function productModal(id, categories) {
       h('div', {}, h('button', { class: 'btn small', type: 'button', onclick: drawBarcodes }, 'Afficher les codes-barres')),
       barcodes,
       h('p', { class: 'muted' }, 'Les codes-barres EAN-13 valides s\'affichent ici : vous pouvez les scanner à l\'écran avec l\'application pour tester.')),
+    h('fieldset', {}, h('legend', {}, 'Remise maximale et nouveauté'),
+      h('div', { class: 'grid3' }, f('Remise maximale sur cet article (%)', maxDisc)),
+      h('p', { class: 'muted' }, "Aucune remise (client, promo, implantation), seule ou cumulée, ne descend le prix sous ce plafond. Vide : pas de plafond."),
+      isNew.el),
     h('fieldset', {}, h('legend', {}, 'Stock'), stockOut.el,
       h('div', { class: 'grid3' }, f('Retour prévu le (vide = durée indéterminée)', stockBack)),
       h('p', { class: 'muted' }, "En rupture, l'article reste visible dans l'application avec la mention « Rupture de stock », mais ne peut plus être ajouté au panier. À la date de retour, il redevient commandable tout seul.")),
@@ -709,6 +715,7 @@ async function productModal(id, categories) {
     });
     const body = { ref: ref.value, code: code.value, name: name.value, categoryId: cat.value || null, description: desc.value, imageUrl: image.value,
       active: active.input.checked, units, stockOut: stockOut.input.checked, stockBackOn: stockBack.value,
+      isNew: isNew.input.checked, maxDiscountPct: maxDisc.value.trim() === '' ? null : num(maxDisc.value),
       specs: specs.value.split('\n').map((l) => l.split(/:(.*)/s).slice(0, 2).map((x) => (x || '').trim())).filter((s) => s[0]).map((s) => [s[0], s[1] || '']) };
     await api(id ? `/admin/products/${id}` : '/admin/products', { method: id ? 'PUT' : 'POST', body });
     reload();
@@ -717,24 +724,35 @@ async function productModal(id, categories) {
 
 // ---------- Catégories ----------
 async function categoriesTab() {
-  const { categories } = await api('/categories');
+  const { categories } = await api('/categories?all=1');
   const name = text('', { placeholder: 'Nouvelle catégorie' });
   main.replaceChildren(
     h('div', { class: 'toolbar' }, h('h2', {}, 'Catégories'), name,
       h('button', { class: 'btn primary', onclick: async () => {
         await api('/admin/categories', { method: 'POST', body: { name: name.value, sort: categories.length } }).then(reload, oops);
       } }, 'Ajouter')),
-    table(['Nom', 'Ordre d\'affichage', { num: 'Articles' }, ''], categories.map((c) => {
+    table(['Nom', 'Ordre d\'affichage', { num: 'Articles' }, "Visible dans l'application", ''], categories.map((c) => {
       const n = text(c.name);
       const s = h('input', { type: 'number', value: c.sort, style: { width: '90px' } });
       const catFile = importInput('/admin/products/import', (r) => `${r.created} article(s) créé(s), ${r.updated} mis à jour, tous rangés dans « ${c.name} ».`, { categoryId: c.id });
-      return h('tr', {}, h('td', {}, n), h('td', {}, s), h('td', { class: 'num' }, c.count),
+      const save = (active) => api(`/admin/categories/${c.id}`, { method: 'PUT', body: { name: n.value, sort: Number(s.value), active } }).then(reload, oops);
+      const on = h('input', { type: 'checkbox', checked: c.active, 'aria-label': `Catégorie ${c.name} visible dans l'application`, onchange: () => save(on.checked) });
+      const show = () => { productFilter.category = String(c.id); productFilter.q = ''; tab = 'articles'; shell(); };
+      // Double-clic sur la ligne (hors champs et boutons) : ouvre les articles de cette catégorie.
+      return h('tr', { class: 'dbl' + (c.active ? '' : ' off'), title: 'Double-cliquez pour voir les articles de cette catégorie',
+        ondblclick: (e) => { if (!e.target.closest('input, button, label')) show(); } },
+        h('td', {}, n), h('td', {}, s), h('td', { class: 'num' }, c.count),
+        h('td', {}, h('label', { class: 'check' }, on, c.active ? 'Activée' : 'Désactivée')),
         h('td', { class: 'num' },
+          h('button', { class: 'btn small', onclick: show }, 'Voir les articles'), ' ',
           catFile, h('button', { class: 'btn small', title: 'Tous les articles du fichier seront rangés dans cette catégorie', onclick: () => catFile.click() }, 'Importer un Excel ici'), ' ',
-          h('button', { class: 'btn small', onclick: () => api(`/admin/categories/${c.id}`, { method: 'PUT', body: { name: n.value, sort: Number(s.value) } }).then(reload, oops) }, 'Enregistrer'), ' ',
+          h('button', { class: 'btn small', onclick: () => save(on.checked) }, 'Enregistrer'), ' ',
           h('button', { class: 'btn small danger', disabled: c.count > 0, title: c.count ? 'Catégorie non vide' : '',
             onclick: async () => (await ask(`Supprimer la catégorie « ${c.name} » ?`, 'Supprimer')) && api(`/admin/categories/${c.id}`, { method: 'DELETE' }).then(reload, oops) }, 'Supprimer')));
-    })));
+    })),
+    h('p', { class: 'muted', style: { marginTop: '12px' } },
+      "Double-cliquez sur une ligne pour ouvrir ses articles dans « Articles et prix ». Une catégorie désactivée disparaît de l'application avec tous ses articles ; ",
+      'ils restent enregistrés et reviennent dès qu\'elle est réactivée.'));
 }
 
 // ---------- Clients ----------
@@ -758,7 +776,7 @@ async function clientsTab() {
 }
 
 async function clientModal(id, users) {
-  const [data, { categories }] = await Promise.all([id ? api(`/clients/${id}`) : { client: { active: true, discountPct: 0 }, discounts: [] }, api('/categories')]);
+  const [data, { categories }] = await Promise.all([id ? api(`/clients/${id}`) : { client: { active: true, discountPct: 0 }, discounts: [] }, api('/categories?all=1')]);
   const c = data.client;
   const inp = {};
   const t = (key, label, attrs) => f(label, (inp[key] = text(c[key], attrs)));
@@ -858,6 +876,62 @@ function promoModal(p) {
       const dlg = e.target.closest('dialog');
       if (!(await ask('Supprimer cette promo ?', 'Supprimer'))) return;
       await api(`/admin/promos/${p.id}`, { method: 'DELETE' }).catch(oops);
+      dlg.close();
+      reload();
+    } }, 'Supprimer')] : [],
+  });
+}
+
+// ---------- Actualités : « Prochainement » et « Informations » de l'application ----------
+const POST_KINDS = [['prochainement', 'Prochainement'], ['information', 'Informations']];
+async function postsTab() {
+  const [{ posts }, { products }] = await Promise.all([api('/admin/posts'), api('/products?new=1')]);
+  main.replaceChildren(
+    h('div', { class: 'toolbar' }, h('h2', {}, 'Actualités de l\'application'),
+      h('button', { class: 'btn primary', onclick: () => postModal(null) }, 'Nouvelle actualité')),
+    POST_KINDS.map(([kind, label]) => [h('h3', { style: { margin: '18px 0 8px' } }, label),
+      table(['Titre', 'Date', 'Texte', 'État'], posts.filter((p) => p.kind === kind).map((p) =>
+        h('tr', { class: 'click' + (p.active ? '' : ' off'), onclick: () => postModal(p) },
+          h('td', {}, h('b', {}, p.title)), h('td', {}, p.date ? frDay(p.date) : '—'), h('td', { class: 'muted' }, p.body.slice(0, 90)),
+          h('td', {}, p.active ? 'Publiée' : 'Masquée'))), 'Rien pour le moment.')]),
+    h('h3', { style: { margin: '18px 0 8px' } }, `Nouveautés (${products.length})`),
+    h('p', { class: 'muted' }, "L'onglet « Nouveautés » de l'application liste les articles cochés « Nouveauté » dans leur fiche (ou « nouveau = oui » dans le fichier Excel). ",
+      products.length ? `Actuellement : ${products.slice(0, 8).map((p) => p.ref).join(', ')}${products.length > 8 ? '…' : ''}.` : 'Aucun article ne l\'est pour le moment.'));
+}
+function postModal(p) {
+  const d = p || { kind: 'information', active: true, date: new Date().toISOString().slice(0, 10) };
+  const kind = select(POST_KINDS, d.kind);
+  const title = text(d.title, { required: true });
+  const body = area(d.body, 6);
+  const date = h('input', { type: 'date', value: d.date || '' });
+  const image = text(d.imageUrl, { placeholder: 'https://… ou image choisie ci-dessous' });
+  const active = check('Publiée dans l\'application', d.active);
+  const file = h('input', { type: 'file', accept: 'image/png,image/jpeg', hidden: true, onchange: async () => {
+    const f0 = file.files[0];
+    file.value = '';
+    if (!f0) return;
+    try {
+      image.value = (await api('/admin/uploads', { method: 'POST', body: { dataUrl: await readImage(f0, 1200) } })).url;
+    } catch (e) {
+      oops(e);
+    }
+  } });
+  modal(p ? 'Modifier l\'actualité' : 'Nouvelle actualité', [
+    h('div', { class: 'grid3' }, f('Onglet', kind), f('Date (annoncée, ou du message)', date)),
+    f('Titre *', title), f('Texte', body),
+    h('div', { class: 'toolbar', style: { margin: 0 } }, file, h('button', { class: 'btn', type: 'button', onclick: () => file.click() }, 'Choisir une image (PNG ou JPEG)…')),
+    f('Image', image),
+    active.el,
+  ], {
+    onSave: async () => {
+      await api(p ? `/admin/posts/${p.id}` : '/admin/posts', { method: p ? 'PUT' : 'POST',
+        body: { kind: kind.value, title: title.value, body: body.value, date: date.value, imageUrl: image.value, active: active.input.checked } });
+      reload();
+    },
+    extra: p ? [h('button', { class: 'btn danger', type: 'button', onclick: async (e) => {
+      const dlg = e.target.closest('dialog');
+      if (!(await ask('Supprimer cette actualité ?', 'Supprimer'))) return;
+      await api(`/admin/posts/${p.id}`, { method: 'DELETE' }).catch(oops);
       dlg.close();
       reload();
     } }, 'Supprimer')] : [],

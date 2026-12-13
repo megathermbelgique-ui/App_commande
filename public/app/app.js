@@ -177,6 +177,9 @@ const routes = [
   [/^\/implantation$/, implantationView],
   [/^\/compte$/, accountView],
   [/^\/livraisons$/, deliveriesView],
+  [/^\/nouveautes$/, newProductsView],
+  [/^\/prochainement$/, () => postsView('prochainement')],
+  [/^\/informations$/, () => postsView('information')],
   [/^\/livraison\/(\d+)$/, deliveryView],
 ];
 function route() {
@@ -261,7 +264,10 @@ function home() {
         tile('/implantation', 'ruler', 'Implantation', 'Assortiment au mètre'),
         tile('/commandes', 'list', 'Commandes passées', 'Suivi et statuts'),
         tile('/clients', 'people', 'Clients', 'Fiches et nouveaux clients'),
-        tile('/promos', 'tag', 'Promos', 'Offres du moment', state.user.role === 'admin' ? '' : 'wide low'),
+        tile('/promos', 'tag', 'Promos', 'Offres du moment'),
+        tile('/nouveautes', 'star', 'Nouveautés', 'Derniers articles arrivés'),
+        tile('/prochainement', 'clock', 'Prochainement', 'Ce qui arrive bientôt'),
+        tile('/informations', 'info', 'Informations', 'Messages du bureau', state.user.role === 'admin' ? '' : 'wide low'),
         state.user.role === 'admin' ? tile('/livraisons', 'truck', 'Livraisons', 'Tournée et signatures') : null))
   );
 }
@@ -434,11 +440,35 @@ function scanView() {
       scanner?.resume();
     }
   }
+  // Suggestions pour ce client (ses habitudes, hors articles déjà au panier) : un toucher ouvre la fenêtre d'ajout.
+  const recoStrip = h('div', { class: 'reco-strip', hidden: true });
+  const loadReco = async () => {
+    try {
+      const { recommendations } = await api(`/clients/${state.client.id}/recommendations?exclude=${getCart().map((l) => l.productId).join(',')}`);
+      recoStrip.hidden = !recommendations.length;
+      recoStrip.replaceChildren(h('span', {}, 'Recommandé'), ...recommendations.map((p) =>
+        h('button', { class: 'reco-chip', title: p.reason, onclick: async () => {
+          if (busy) return;
+          busy = true;
+          scanner?.pause();
+          try {
+            const { product } = await api(`/products/${p.id}?client=${state.client.id}`);
+            openAddSheet(product, p.unit, () => { busy = false; scanner?.resume(); loadReco(); });
+          } catch (e) {
+            busy = false;
+            scanner?.resume();
+            fail(e);
+          }
+        } }, h('b', {}, p.name), h('small', {}, `${eur(p.priceCents)} · ${p.reason}`))));
+    } catch {}
+  };
+  loadReco();
   const manual = h('input', { type: 'text', placeholder: 'Code-barres ou référence', autocapitalize: 'off', autocorrect: 'off', enterkeyhint: 'go' });
   $view.replaceChildren(
     h('div', { class: 'camera' }, video, h('div', { class: 'frame' }), message),
     h('button', { class: 'scan-client', onclick: () => { setClient(null); scanView(); } },
       h('span', {}, 'Client'), h('b', {}, state.client.name), h('u', {}, 'Changer')),
+    recoStrip,
     h('form', { class: 'scan-manual', onsubmit: (e) => { e.preventDefault(); const v = manual.value.trim(); if (v) { manual.value = ''; manual.blur(); lookup(v); } } },
       manual, h('button', { class: 'btn primary', type: 'submit' }, 'OK'))
   );
@@ -536,6 +566,24 @@ function cartView() {
           h('button', { class: 'btn small', onclick: () => switchUnit(l) }, l.hint.action.label)) : null);
     };
     const { loose, plans } = groupLines(quote.lines);
+    // « Recommandé pour ce client » : ses articles habituels qui ne sont pas encore dans le panier.
+    const recoBox = h('div', { class: 'card reco', hidden: true });
+    api(`/clients/${state.client.id}/recommendations?exclude=${quote.lines.map((l) => l.productId).join(',')}`).then(({ recommendations }) => {
+      if (mine !== seq || !recommendations.length) return;
+      recoBox.hidden = false;
+      recoBox.replaceChildren(h('h3', {}, 'Recommandé pour ce client'),
+        h('div', { class: 'rows' }, recommendations.map((p) => h('div', { class: 'row split' },
+          h('button', { class: 'rowmain', onclick: () => go(`/produit/${p.id}`) },
+            h('div', { class: 'thumb' }, p.imageUrl ? photo(p.imageUrl, { alt: '', loading: 'lazy' }) : icon('box', 26)),
+            h('div', { class: 'grow' }, h('b', {}, p.name), h('small', {}, p.reason), h('small', { class: 'price' }, eur(p.priceCents)))),
+          h('button', { class: 'rowadd', 'aria-label': `Ajouter ${p.name} au panier`, onclick: () => {
+            const cart = getCart();
+            cart.push({ productId: p.id, unit: p.unit, qty: 1 });
+            setCart(cart);
+            toast('Article ajouté au panier');
+            refresh();
+          } }, icon('plus', 22))))));
+    }).catch(() => {});
     const cr = quote.credit;
     const pctDone = quote.francoCents ? Math.min(100, (quote.totalCents / quote.francoCents) * 100) : 100;
     const send = h('button', { class: 'btn primary big', disabled: !quote.canOrder, onclick: submit }, icon('check', 22), 'Envoyer la commande');
@@ -569,6 +617,7 @@ function cartView() {
           : null,
         cr && cr.limitCents != null && !cr.blocked
           ? h('p', { class: 'muted' }, `Crédit : encours ${eur(cr.outstandingCents)} + cette commande ${eur(cr.orderCents)} TTC, limite ${eur(cr.limitCents)}.`) : null),
+      recoBox,
       note,
       send,
       h('button', { class: 'btn ghost', onclick: () => go('/scan') }, icon('scan', 18), 'Continuer à scanner'),
@@ -622,7 +671,8 @@ function lineText(l, withQty = false) {
     h('small', {}, `Réf. ${l.ref} · ${withQty ? `${l.qty} × ` : ''}${l.unitLabel}${l.unitQty > 1 ? ` de ${l.unitQty} pcs` : ''}`),
     h('small', {}, `${eur(l.netCents)} / ${l.unitLabel.toLowerCase()}`,
       l.discountPct ? h('em', { class: l.promo ? 'promo' : '' }, ` -${pctText(l.discountPct)}${l.promo ? ' promo' : ''}`) : null,
-      l.extraPct ? h('em', {}, ` -${pctText(l.extraPct)} implantation`) : null),
+      l.extraPct ? h('em', {}, ` -${pctText(l.extraPct)} implantation`) : null,
+      l.capped ? h('em', { class: 'promo' }, ' (remise maximale de l\'article)') : null),
   ];
 }
 // Sépare les articles libres des implantations (une implantation = un groupe).
@@ -689,6 +739,7 @@ function productRow(p) {
       h('div', { class: 'thumb' }, p.imageUrl ? photo(p.imageUrl, { alt: '', loading: 'lazy' }) : icon('box', 26)),
       h('div', { class: 'grow' }, h('b', {}, p.name), h('small', {}, `Réf. ${p.ref}${p.code ? ' · ' + p.code : ''}`),
         priced ? h('small', { class: 'price' }, eur(p.priceCents)) : null,
+        p.isNew ? h('span', { class: 'chip new' }, 'Nouveau') : null,
         p.outOfStock ? h('small', { class: 'stockout' }, stockText(p)) : null)),
     side);
 }
@@ -1057,6 +1108,35 @@ async function implantationView() {
       h('button', { class: 'chipbtn', onclick: () => { input.value = String(m).replace('.', ','); show(); } }, fmt(m)))) : null,
     out));
   show();
+}
+
+// ---------- Nouveautés, Prochainement, Informations ----------
+async function newProductsView() {
+  header('Nouveautés', { back: '/' });
+  $view.replaceChildren(loading());
+  try {
+    const { products } = await api('/products?new=1');
+    $view.replaceChildren(h('div', { class: 'pad' }, orderClientBar(newProductsView),
+      h('div', { class: 'rows' }, products.length ? products.map(productRow) : empty('Pas de nouveauté pour le moment.'))));
+  } catch (e) {
+    fail(e);
+  }
+}
+async function postsView(kind) {
+  const soon = kind === 'prochainement';
+  header(soon ? 'Prochainement' : 'Informations', { back: '/' });
+  $view.replaceChildren(loading());
+  try {
+    const { posts } = await api('/posts?kind=' + kind);
+    $view.replaceChildren(h('div', { class: 'pad' }, posts.length ? posts.map((p) => h('article', { class: 'card post' },
+      p.imageUrl ? photo(p.imageUrl, { class: 'postimg', alt: '' }) : null,
+      p.date ? h('small', {}, soon ? `Prévu le ${frDay(p.date)}` : frDay(p.date)) : null,
+      h('h2', {}, p.title),
+      p.body ? h('p', { class: 'desc' }, p.body) : null))
+      : empty(soon ? 'Rien d\'annoncé pour le moment.' : 'Aucune information pour le moment.')));
+  } catch (e) {
+    fail(e);
+  }
 }
 
 // ---------- Promos ----------
