@@ -1423,7 +1423,8 @@ function ensureAdmin(store) {
   return { username, password, generated: !process.env.ADMIN_PASSWORD };
 }
 
-if (require.main === module) {
+// Démarre le serveur. Si le port est déjà pris, essaie les suivants (utile au lanceur Windows).
+function start({ quiet = false } = {}) {
   const dataDir = process.env.DATA_DIR || path.join(ROOT, 'data');
   const store = open(path.join(dataDir, 'commandes.db'));
   store.uploadDir = path.join(dataDir, 'uploads');
@@ -1431,25 +1432,37 @@ if (require.main === module) {
   if (!store.q('SELECT 1 AS x FROM products LIMIT 1').get()) {
     if (process.env.SEED_CATALOG !== '0') {
       const n = require('./catalog')(store);
-      if (n) console.log(`Catalogue Bormann Pro chargé : ${n} articles (sans prix : à compléter dans l'interface PC).`);
+      if (n && !quiet) console.log(`Catalogue Bormann Pro chargé : ${n} articles (sans prix : à compléter dans l'interface PC).`);
     }
     if (process.env.SEED_DEMO !== '0') {
       require('./seed')(store);
-      console.log('Données de démonstration chargées (articles, clients et promos fictifs).');
+      if (!quiet) console.log('Données de démonstration chargées (articles, clients et promos fictifs).');
     }
   }
-  const port = Number(process.env.PORT) || 3000;
   const app = createApp(store);
   setInterval(() => app.locals.runAutoReminders().catch((e) => console.error(e)), 3600e3).unref();
-  app.listen(port, () => {
-    console.log(`Serveur démarré : http://localhost:${port}  (interface PC : /admin)`);
-    if (created) {
-      console.log('──────────────────────────────────────────────');
-      console.log(` Compte administrateur créé : ${created.username}`);
-      if (created.generated) console.log(` Mot de passe (à noter, affiché une seule fois) : ${created.password}`);
-      console.log('──────────────────────────────────────────────');
-    }
+  const first = Number(process.env.PORT) || 3000;
+  return new Promise((resolve, reject) => {
+    const tryPort = (port) => {
+      const server = app.listen(port);
+      server.once('listening', () => {
+        if (!quiet) {
+          console.log(`Serveur démarré : http://localhost:${port}  (interface PC : /admin)`);
+          if (created) {
+            console.log('──────────────────────────────────────────────');
+            console.log(` Compte administrateur créé : ${created.username}`);
+            if (created.generated) console.log(` Mot de passe (à noter, affiché une seule fois) : ${created.password}`);
+            console.log('──────────────────────────────────────────────');
+          }
+        }
+        resolve({ port, created, server });
+      });
+      server.once('error', (e) => (e.code === 'EADDRINUSE' && port < first + 20 && !process.env.PORT ? tryPort(port + 1) : reject(e)));
+    };
+    tryPort(first);
   });
 }
 
-module.exports = { createApp, ensureAdmin };
+if (require.main === module) start().catch((e) => { console.error(e.message); process.exit(1); });
+
+module.exports = { createApp, ensureAdmin, start };

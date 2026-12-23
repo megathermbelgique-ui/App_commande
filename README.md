@@ -188,6 +188,13 @@ public/shared/  utilitaires communs
 catalog/        catalogue Bormann Pro (données + photos)
 ```
 
+## Version d'essai pour Windows
+
+`bash scripts/build-windows.sh` construit `build/windows/commandes-bormann-windows.zip` : un dossier avec `Commandes Bormann.exe`
+et un dossier `app`. La personne décompresse, double-clique sur le programme : le serveur démarre sur son PC, l'interface PC
+s'ouvre dans le navigateur, et l'application est joignable depuis un téléphone du même Wi-Fi (sans caméra, faute de https).
+Identifiants d'essai et mode d'emploi dans `LISEZ-MOI.txt`. Le programme n'est pas signé : Windows affiche un avertissement au premier lancement.
+
 ## Démonstrations sans serveur
 
 `node scripts/build-demo.js` construit deux versions autonomes, dont les données restent dans le navigateur :

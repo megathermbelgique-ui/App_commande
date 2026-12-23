@@ -1,0 +1,42 @@
+COMMANDES BORMANN - VERSION D'ESSAI POUR WINDOWS
+=================================================
+
+Ce dossier contient les deux parties du programme :
+  - l'interface PC (bureau) : commandes, factures, articles et prix, clients...
+  - l'application des delegues et des livreurs (scan, panier, catalogue...)
+
+POUR DEMARRER
+  1. Decompressez tout le dossier (clic droit sur le fichier .zip, "Extraire tout").
+     Ne lancez pas le programme depuis l'interieur du .zip.
+  2. Double-cliquez sur "Commandes Bormann.exe".
+  3. Windows peut afficher "Windows a protege votre ordinateur" : le programme n'est pas
+     signe. Cliquez sur "Informations complementaires", puis "Executer quand meme".
+  4. Une fenetre noire s'ouvre et affiche les adresses ; l'interface PC s'ouvre dans
+     votre navigateur. Laissez la fenetre noire ouverte pendant l'essai.
+
+  Identifiant : admin
+  Mot de passe : Bormann-2026
+  (a changer dans l'onglet "Identifiants" si l'essai dure)
+
+L'APPLICATION SUR UN TELEPHONE OU UNE TABLETTE
+  Le telephone doit etre sur le meme Wi-Fi que ce PC. Ouvrez dans son navigateur
+  l'adresse affichee dans la fenetre noire (du type http://192.168.x.x:3000/).
+  Au premier essai, Windows demande d'autoriser l'acces au reseau : acceptez.
+
+  LIMITE DE CETTE VERSION D'ESSAI : la camera du telephone ne s'allume pas, car un
+  telephone n'autorise la camera que sur une adresse securisee (https). Pour essayer le
+  scan, tapez le code-barres ou la reference dans le champ sous la camera.
+  La camera fonctionnera une fois le programme installe sur un vrai serveur.
+
+  Pour creer un delegue ou un livreur : interface PC, onglet "Identifiants".
+
+CE QUE CONTIENT L'ESSAI
+  - le catalogue Bormann Pro (969 articles, sans prix)
+  - 30 articles de demonstration avec prix et codes-barres, 4 clients et 3 promos fictifs
+  Vos donnees d'essai sont gardees dans le dossier "donnees", a cote du programme.
+  Pour repartir de zero : fermez le programme et supprimez le dossier "donnees".
+
+POUR ARRETER
+  Fermez la fenetre noire.
+
+Les e-mails (rappels de paiement, avis au client) ne partent pas dans cette version.
